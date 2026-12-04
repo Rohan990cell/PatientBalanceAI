@@ -17,7 +17,12 @@ import {
   PostureLeanDirection,
 } from "../../types/vision";
 import { BlinkDetector } from "./BlinkDetector";
-import { CameraService, isRealSenseRgbLabel, isLenovoCameraLabel } from "./CameraService";
+import {
+  CameraService,
+  isRealSenseRgbLabel,
+  isLenovoCameraLabel,
+  isVirtualCameraLabel,
+} from "./CameraService";
 import { PoseLandmarkStabilizer, LandmarkLike } from "./poseLandmarkStabilizer";
 
 /**
@@ -130,14 +135,24 @@ export class VisionEngine {
     const isRealSenseAvailable = !!realSenseDev;
     const hasLenovoDev = mapped.some((d) => d.sourceType === "lenovo");
 
-    // Preserve valid selection, prioritize RealSense RGB if no previous user selection,
-    // otherwise fallback to first available camera.
+    // Prefer RealSense RGB whenever it is present — do not keep a sticky laptop/virtual pick
     let selectedId = this.currentState.selectedCameraId;
     if (selectedId && !mapped.some((c) => c.deviceId === selectedId)) {
       selectedId = null;
     }
-    if (!selectedId) {
-      selectedId = realSenseDev ? realSenseDev.deviceId : (mapped[0]?.deviceId ?? null);
+    const selectedMapped = selectedId
+      ? mapped.find((c) => c.deviceId === selectedId)
+      : undefined;
+    const selectedIsLaptopOrVirtual = Boolean(
+      selectedMapped &&
+        (selectedMapped.sourceType === "lenovo" ||
+          isLenovoCameraLabel(selectedMapped.label) ||
+          isVirtualCameraLabel(selectedMapped.label))
+    );
+    if (realSenseDev && (!selectedId || selectedIsLaptopOrVirtual || !selectedMapped?.isRealSenseRgb)) {
+      selectedId = realSenseDev.deviceId;
+    } else if (!selectedId) {
+      selectedId = mapped[0]?.deviceId ?? null;
     }
 
     const currentDev = mapped.find((c) => c.deviceId === selectedId);
@@ -295,20 +310,34 @@ export class VisionEngine {
       return false;
     }
 
-    // Determine target device — prefer RealSense RGB; avoid sticky Virtual Camera selection
+    // Refresh device list (unlock labels if needed) then prefer RealSense RGB
+    if (
+      this.currentState.availableCameras.length === 0 ||
+      !this.currentState.isRealSenseAvailable
+    ) {
+      await this.enumerateCameras(true);
+    }
+
+    // Determine target device — prefer RealSense RGB over sticky laptop/virtual picks
     const selectedId = this.currentState.selectedCameraId || undefined;
     const selectedDev = selectedId
       ? this.currentState.availableCameras.find((c) => c.deviceId === selectedId)
       : undefined;
-    const realSenseDev = this.currentState.availableCameras.find((c) => c.isRealSenseRgb);
-    const selectedLooksVirtual = Boolean(
-      selectedDev?.label && /virtual|obs|manycam|snap camera/i.test(selectedDev.label)
+    const realSenseDev =
+      this.currentState.availableCameras.find(
+        (c) => c.isRealSenseRgb && /rgb/i.test(c.label || "")
+      ) || this.currentState.availableCameras.find((c) => c.isRealSenseRgb);
+    const selectedLooksLaptopOrVirtual = Boolean(
+      selectedDev &&
+        (selectedDev.sourceType === "lenovo" ||
+          isLenovoCameraLabel(selectedDev.label) ||
+          isVirtualCameraLabel(selectedDev.label) ||
+          /virtual|obs|manycam|snap camera|integrated|lenovo/i.test(selectedDev.label || ""))
     );
     const targetDeviceId =
-      deviceId ||
-      (selectedLooksVirtual && realSenseDev ? realSenseDev.deviceId : undefined) ||
-      selectedId ||
       realSenseDev?.deviceId ||
+      (deviceId && deviceId !== "realsense-rgb" ? deviceId : undefined) ||
+      (!selectedLooksLaptopOrVirtual ? selectedId : undefined) ||
       undefined;
     const targetDev = this.currentState.availableCameras.find((c) => c.deviceId === targetDeviceId);
     const isTargetingRealSense =

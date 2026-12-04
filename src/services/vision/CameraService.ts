@@ -15,11 +15,18 @@ export interface CameraErrorResult {
  */
 export function isRealSenseRgbLabel(label?: string | null): boolean {
   if (!label) return false;
+  // Never treat the depth-only stream as the RGB camera
+  if (isRealSenseDepthLabel(label)) return false;
   const l = label.toLowerCase();
-  const hasBrand = l.includes("realsense") || l.includes("455") || l.includes("d455");
-  const hasRgb = l.includes("rgb");
-  const isDepthOnly = l.includes("depth") && !l.includes("rgb");
-  return (hasBrand && hasRgb && !isDepthOnly) || label.includes("455f RGB");
+  const hasBrand =
+    l.includes("realsense") ||
+    l.includes("d455") ||
+    l.includes("d435") ||
+    /\b455f?\b/.test(l) ||
+    (l.includes("intel") && l.includes("455"));
+  if (!hasBrand) return false;
+  // Prefer explicit RGB; also accept RealSense color devices that omit "RGB" in the label
+  return l.includes("rgb") || !l.includes("depth") || l.includes("455f rgb");
 }
 
 /**
@@ -174,36 +181,54 @@ export class CameraService {
     }
 
     try {
-      // Prefer Intel RealSense RGB when available; never fall back to a black Virtual Camera
-      const cameras = await this.getAvailableCameras(false);
-      const realSenseRgb = cameras.find((d) => isRealSenseRgbLabel(d.label));
+      // Unlock labels only when masked — avoid an extra open/close that can stall RealSense
+      const cameras = await this.getAvailableCameras(true);
+      const realSenseCandidates = cameras.filter((d) => isRealSenseRgbLabel(d.label));
+      // Prefer an explicit "RGB" labeled stream when several RealSense entries exist
+      const realSenseRgb =
+        realSenseCandidates.find((d) => /rgb/i.test(d.label)) || realSenseCandidates[0];
       const physicalFallback = cameras.find(
+        (d) =>
+          !isRealSenseDepthLabel(d.label) &&
+          !isVirtualCameraLabel(d.label) &&
+          !isLenovoCameraLabel(d.label)
+      );
+      const laptopFallback = cameras.find(
         (d) => !isRealSenseDepthLabel(d.label) && !isVirtualCameraLabel(d.label)
       );
       const requested = deviceId
         ? cameras.find((d) => d.deviceId === deviceId)
         : undefined;
-      // If caller asked for a virtual cam (or selection is virtual) but RealSense exists, use RealSense
-      const resolvedDeviceId =
-        requested && isVirtualCameraLabel(requested.label) && realSenseRgb
-          ? realSenseRgb.deviceId
-          : deviceId || realSenseRgb?.deviceId || physicalFallback?.deviceId || undefined;
+      const requestedIsLaptopOrVirtual = Boolean(
+        requested &&
+          (isVirtualCameraLabel(requested.label) || isLenovoCameraLabel(requested.label))
+      );
+      // Prefer RealSense RGB when plugged in — do not stick to laptop/virtual selection
+      const resolvedDeviceId = realSenseRgb
+        ? realSenseRgb.deviceId
+        : requested && !requestedIsLaptopOrVirtual
+          ? requested.deviceId
+          : deviceId && !requestedIsLaptopOrVirtual
+            ? deviceId
+            : physicalFallback?.deviceId || laptopFallback?.deviceId || undefined;
+      if (realSenseRgb && requested && requested.deviceId !== realSenseRgb.deviceId) {
+        console.log(
+          `[CameraService] Overriding "${requested.label}" → RealSense RGB "${realSenseRgb.label}"`
+        );
+      }
       const preferRealSense = Boolean(
-        (resolvedDeviceId &&
-          cameras.some((d) => d.deviceId === resolvedDeviceId && isRealSenseRgbLabel(d.label))) ||
-          (!deviceId && realSenseRgb)
+        resolvedDeviceId &&
+          cameras.some((d) => d.deviceId === resolvedDeviceId && isRealSenseRgbLabel(d.label))
       );
 
-      // Requirement 7: exact deviceId when known; always request 30 FPS for multimodal fusion
+      // Soft constraints: RealSense often hangs if frameRate.max is locked to 30
       const videoConstraints: MediaTrackConstraints = {
         ...(resolvedDeviceId
           ? { deviceId: { exact: resolvedDeviceId } }
           : { facingMode: "user" as const }),
-        frameRate: preferRealSense
-          ? { ideal: TARGET_CAMERA_FPS, max: TARGET_CAMERA_FPS }
-          : { ideal: TARGET_CAMERA_FPS, max: 60 },
-        width: { ideal: preferRealSense ? 1280 : 1280 },
-        height: { ideal: preferRealSense ? 720 : 720 },
+        frameRate: { ideal: TARGET_CAMERA_FPS },
+        width: { ideal: 1280 },
+        height: { ideal: 720 },
       };
 
       const constraints: MediaStreamConstraints = {
@@ -217,31 +242,67 @@ export class CameraService {
         JSON.stringify(constraints)
       );
 
+      const getUserMediaWithTimeout = (
+        c: MediaStreamConstraints,
+        ms = 8000
+      ): Promise<MediaStream> =>
+        new Promise((resolve, reject) => {
+          let settled = false;
+          const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            reject(Object.assign(new Error("getUserMedia timed out"), { name: "TimeoutError" }));
+          }, ms);
+          navigator.mediaDevices
+            .getUserMedia(c)
+            .then((s) => {
+              if (settled) {
+                // Timed out already — release this late stream so the camera is free
+                s.getTracks().forEach((t) => t.stop());
+                return;
+              }
+              settled = true;
+              clearTimeout(timer);
+              resolve(s);
+            })
+            .catch((err) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              reject(err);
+            });
+        });
+
       let stream: MediaStream;
       try {
-        stream = await navigator.mediaDevices.getUserMedia(constraints);
+        stream = await getUserMediaWithTimeout(constraints);
       } catch (err: unknown) {
         const e = err as { name?: string };
-        // Fallback: If exact deviceId / frameRate overconstrained, retry with ideal constraints
-        if (e.name === "OverconstrainedError" && resolvedDeviceId) {
+        // Fallback: looser deviceId / no resolution lock (fixes RealSense hangs)
+        if (resolvedDeviceId) {
           console.warn(
-            "[CameraService] OverconstrainedError. Retrying with ideal deviceId + ideal 30 FPS..."
+            `[CameraService] getUserMedia failed (${e.name || "error"}). Retrying with ideal deviceId only...`
           );
-          stream = await navigator.mediaDevices.getUserMedia({
-            video: {
-              deviceId: { ideal: resolvedDeviceId },
-              frameRate: { ideal: TARGET_CAMERA_FPS },
-              width: { ideal: 1280 },
-              height: { ideal: 720 },
-            },
-            audio: false,
-          });
+          try {
+            stream = await getUserMediaWithTimeout({
+              video: {
+                deviceId: { ideal: resolvedDeviceId },
+                frameRate: { ideal: TARGET_CAMERA_FPS },
+              },
+              audio: false,
+            });
+          } catch (err2: unknown) {
+            // Last resort: deviceId only
+            console.warn("[CameraService] Second retry with bare deviceId...");
+            stream = await getUserMediaWithTimeout({
+              video: { deviceId: { ideal: resolvedDeviceId } },
+              audio: false,
+            });
+          }
         } else if (e.name === "OverconstrainedError") {
           console.warn("[CameraService] OverconstrainedError. Retrying with minimal video constraints...");
-          stream = await navigator.mediaDevices.getUserMedia({
-            video: resolvedDeviceId
-              ? { deviceId: { ideal: resolvedDeviceId }, frameRate: { ideal: TARGET_CAMERA_FPS } }
-              : { facingMode: "user", frameRate: { ideal: TARGET_CAMERA_FPS } },
+          stream = await getUserMediaWithTimeout({
+            video: { facingMode: "user", frameRate: { ideal: TARGET_CAMERA_FPS } },
             audio: false,
           });
         } else {
@@ -292,7 +353,17 @@ export class CameraService {
         }
       });
 
-      await videoElement.play();
+      try {
+        await Promise.race([
+          videoElement.play(),
+          new Promise<void>((_, reject) =>
+            setTimeout(() => reject(new Error("video.play timed out")), 4000)
+          ),
+        ]);
+      } catch (playErr) {
+        console.warn("[CameraService] video.play() issue (continuing if stream exists):", playErr);
+        // Stream may still be usable even if autoplay race fails
+      }
       this.isRunning = true;
 
       return { success: true };
