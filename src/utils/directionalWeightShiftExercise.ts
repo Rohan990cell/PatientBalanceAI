@@ -914,6 +914,151 @@ export const DEFAULT_PATIENT_TARGET_OFFSETS_MM = {
 /** Seconds the patient must hold center stance before Target 1 begins */
 export const CENTER_START_HOLD_SECONDS = 3;
 
+/** Clinician-facing complexity for the balloon + board + camera session. */
+export type DirectionalComplexityLevel = "easy" | "medium" | "hard";
+
+/** How T1–T6 directional order is chosen before returning to center. */
+export type DirectionalSequenceMode = "fixed" | "randomized" | "full_shuffle";
+
+export interface DirectionalComplexityPreset {
+  level: DirectionalComplexityLevel;
+  label: string;
+  description: string;
+  leftDistanceMm: number;
+  rightDistanceMm: number;
+  forwardDistanceMm: number;
+  backwardDistanceMm: number;
+  /** Uniform balloon / hit-zone radius (mm) applied to every target. */
+  toleranceMm: number;
+  durations: Record<DirectionalTargetName, number>;
+  sequenceMode: DirectionalSequenceMode;
+}
+
+const EASY_DISTANCE_SCALE = 0.7;
+/** Near DIRECTIONAL_SAFE_BOUNDS (~0.78× / 0.60× board half-extents). */
+const HARD_LATERAL_MM = 173.9;
+const HARD_AP_MM = 71.4;
+
+function uniformDirectionalDurations(seconds: number): Record<DirectionalTargetName, number> {
+  return {
+    "SHIFT LEFT": seconds,
+    "SHIFT RIGHT": seconds,
+    "SHIFT FORWARD": seconds,
+    "SHIFT BACKWARD": seconds,
+    "SHIFT FORWARD-RIGHT": seconds,
+    "SHIFT FORWARD-LEFT": seconds,
+    "SHIFT BACKWARD-RIGHT": seconds,
+    "SHIFT BACKWARD-LEFT": seconds,
+    "RETURN TO CENTER": seconds,
+  };
+}
+
+function clampToleranceMm(mm: number): number {
+  return Math.max(
+    DIRECTIONAL_TOLERANCE_MM_BOUNDS.min,
+    Math.min(DIRECTIONAL_TOLERANCE_MM_BOUNDS.max, mm)
+  );
+}
+
+/**
+ * Easy / Medium / Hard protocol presets.
+ * Medium matches the current far-layout defaults; Easy is closer & larger;
+ * Hard is farther, smaller, longer holds with a fully shuffled order.
+ */
+export const DIRECTIONAL_COMPLEXITY_PRESETS: Record<
+  DirectionalComplexityLevel,
+  DirectionalComplexityPreset
+> = {
+  easy: {
+    level: "easy",
+    label: "Easy",
+    description: "Larger balloons, shorter holds, closer targets, fixed order",
+    leftDistanceMm: parseFloat(
+      (DEFAULT_PATIENT_TARGET_OFFSETS_MM.leftDistanceMm * EASY_DISTANCE_SCALE).toFixed(2)
+    ),
+    rightDistanceMm: parseFloat(
+      (DEFAULT_PATIENT_TARGET_OFFSETS_MM.rightDistanceMm * EASY_DISTANCE_SCALE).toFixed(2)
+    ),
+    forwardDistanceMm: parseFloat(
+      (DEFAULT_PATIENT_TARGET_OFFSETS_MM.forwardDistanceMm * EASY_DISTANCE_SCALE).toFixed(2)
+    ),
+    backwardDistanceMm: parseFloat(
+      (DEFAULT_PATIENT_TARGET_OFFSETS_MM.backwardDistanceMm * EASY_DISTANCE_SCALE).toFixed(2)
+    ),
+    toleranceMm: 64,
+    durations: uniformDirectionalDurations(2),
+    sequenceMode: "fixed",
+  },
+  medium: {
+    level: "medium",
+    label: "Medium",
+    description: "Default far layout with current holds, sizes, and randomized order",
+    leftDistanceMm: DEFAULT_PATIENT_TARGET_OFFSETS_MM.leftDistanceMm,
+    rightDistanceMm: DEFAULT_PATIENT_TARGET_OFFSETS_MM.rightDistanceMm,
+    forwardDistanceMm: DEFAULT_PATIENT_TARGET_OFFSETS_MM.forwardDistanceMm,
+    backwardDistanceMm: DEFAULT_PATIENT_TARGET_OFFSETS_MM.backwardDistanceMm,
+    toleranceMm: DEFAULT_PATIENT_TARGET_OFFSETS_MM.toleranceMm,
+    durations: { ...DEFAULT_DIRECTIONAL_DURATIONS },
+    sequenceMode: "randomized",
+  },
+  hard: {
+    level: "hard",
+    label: "Hard",
+    description: "Smaller balloons, longer holds, farther reach, fully shuffled order",
+    leftDistanceMm: HARD_LATERAL_MM,
+    rightDistanceMm: HARD_LATERAL_MM,
+    forwardDistanceMm: HARD_AP_MM,
+    backwardDistanceMm: HARD_AP_MM,
+    toleranceMm: 28,
+    durations: {
+      ...uniformDirectionalDurations(4),
+      "RETURN TO CENTER": 3,
+    },
+    sequenceMode: "full_shuffle",
+  },
+};
+
+export function getDirectionalComplexityPreset(
+  level: DirectionalComplexityLevel
+): DirectionalComplexityPreset {
+  return DIRECTIONAL_COMPLEXITY_PRESETS[level] ?? DIRECTIONAL_COMPLEXITY_PRESETS.medium;
+}
+
+/** Uniform per-target hit-zone radii from a complexity preset. */
+export function buildTolerancesFromComplexity(
+  level: DirectionalComplexityLevel
+): Record<DirectionalTargetName, number> {
+  const mm = clampToleranceMm(getDirectionalComplexityPreset(level).toleranceMm);
+  return {
+    "SHIFT LEFT": mm,
+    "SHIFT RIGHT": mm,
+    "SHIFT FORWARD": mm,
+    "SHIFT BACKWARD": mm,
+    "SHIFT FORWARD-RIGHT": mm,
+    "SHIFT FORWARD-LEFT": mm,
+    "SHIFT BACKWARD-RIGHT": mm,
+    "SHIFT BACKWARD-LEFT": mm,
+    "RETURN TO CENTER": mm,
+  };
+}
+
+/** Distance overrides from a complexity preset (for PatientSpecificTargetConfig). */
+export function buildDistanceConfigFromComplexity(
+  level: DirectionalComplexityLevel
+): Pick<
+  PatientSpecificTargetConfig,
+  "leftDistanceMm" | "rightDistanceMm" | "forwardDistanceMm" | "backwardDistanceMm" | "toleranceMm"
+> {
+  const p = getDirectionalComplexityPreset(level);
+  return {
+    leftDistanceMm: p.leftDistanceMm,
+    rightDistanceMm: p.rightDistanceMm,
+    forwardDistanceMm: p.forwardDistanceMm,
+    backwardDistanceMm: p.backwardDistanceMm,
+    toleranceMm: clampToleranceMm(p.toleranceMm),
+  };
+}
+
 /**
  * Configurable patient-specific directional assessment parameters.
  * Allows clinicians to tailor target displacement distances to individual rehabilitation protocols.
@@ -1279,34 +1424,68 @@ export function shuffleDirectionalTargets<T>(items: T[]): T[] {
   return arr;
 }
 
+/** Fixed Easy-mode order: axes first, then corners (predictable progression). */
+export const EASY_FIXED_DIRECTIONAL_ORDER: DirectionalTargetName[] = [
+  "SHIFT FORWARD",
+  "SHIFT BACKWARD",
+  "SHIFT FORWARD-RIGHT",
+  "SHIFT FORWARD-LEFT",
+  "SHIFT BACKWARD-RIGHT",
+  "SHIFT BACKWARD-LEFT",
+];
+
 /**
  * Far session sequence:
  * Target 0 = center (pre-start gate, then return after T6).
  * Active order: T1–T6 (corners + forward/back), then return to Target 0 (center).
  * No Target 7.
+ *
+ * sequenceMode:
+ * - fixed — Easy: predictable axis-then-corner order
+ * - randomized — Medium: current paired / lightly shuffled layout (default)
+ * - full_shuffle — Hard: Fisher–Yates shuffle of all six directionals
  */
 export function getRandomizedFarDirectionalTargets(
   customDurations?: Partial<Record<DirectionalTargetName, number>>,
   baseline?: DirectionalCalibrationBaseline | null,
-  targetConfig?: PatientSpecificTargetConfig
+  targetConfig?: PatientSpecificTargetConfig,
+  options?: { sequenceMode?: DirectionalSequenceMode }
 ): DirectionalTarget[] {
   const all = getDirectionalTargets(customDurations, targetConfig, baseline);
   const byName = (name: DirectionalTargetName) => all.find((t) => t.name === name)!;
   const center = byName("RETURN TO CENTER");
+  const sequenceMode = options?.sequenceMode ?? "randomized";
 
-  const cornerPairA = [byName("SHIFT FORWARD-RIGHT"), byName("SHIFT BACKWARD-LEFT")];
-  const axisPair = [byName("SHIFT FORWARD"), byName("SHIFT BACKWARD")];
-  const cornerPairB = [byName("SHIFT FORWARD-LEFT"), byName("SHIFT BACKWARD-RIGHT")];
+  let directionalRaw: DirectionalTarget[];
 
-  const orient = <T,>(pair: T[]): T[] => (Math.random() < 0.2 ? [...pair].reverse() : pair);
+  if (sequenceMode === "fixed") {
+    directionalRaw = EASY_FIXED_DIRECTIONAL_ORDER.map((name) => byName(name));
+  } else if (sequenceMode === "full_shuffle") {
+    directionalRaw = shuffleDirectionalTargets([
+      byName("SHIFT FORWARD"),
+      byName("SHIFT BACKWARD"),
+      byName("SHIFT FORWARD-RIGHT"),
+      byName("SHIFT FORWARD-LEFT"),
+      byName("SHIFT BACKWARD-RIGHT"),
+      byName("SHIFT BACKWARD-LEFT"),
+    ]);
+  } else {
+    const cornerPairA = [byName("SHIFT FORWARD-RIGHT"), byName("SHIFT BACKWARD-LEFT")];
+    const axisPair = [byName("SHIFT FORWARD"), byName("SHIFT BACKWARD")];
+    const cornerPairB = [byName("SHIFT FORWARD-LEFT"), byName("SHIFT BACKWARD-RIGHT")];
 
-  const midPairs =
-    Math.random() < 0.5
-      ? [...orient(axisPair), ...orient(cornerPairB)]
-      : [...orient(cornerPairB), ...orient(axisPair)];
+    const orient = <T,>(pair: T[]): T[] => (Math.random() < 0.2 ? [...pair].reverse() : pair);
+
+    const midPairs =
+      Math.random() < 0.5
+        ? [...orient(axisPair), ...orient(cornerPairB)]
+        : [...orient(cornerPairB), ...orient(axisPair)];
+
+    directionalRaw = [...orient(cornerPairA), ...midPairs];
+  }
 
   // Steps 1–6 only (directional). Center is appended as Target 0 (not 7).
-  const directional = [...orient(cornerPairA), ...midPairs].map((t, i) => ({
+  const directional = directionalRaw.map((t, i) => ({
     ...t,
     stepNumber: i + 1,
     id: `dir-target-${i + 1}-${t.shortLabel.toLowerCase().replace(/\s+/g, "-")}`,
