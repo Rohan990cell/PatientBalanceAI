@@ -58,6 +58,11 @@ import {
   DEFAULT_DIRECTIONAL_DURATIONS,
   DEFAULT_DIRECTIONAL_TOLERANCES_MM,
   DIRECTIONAL_TOLERANCE_MM_BOUNDS,
+  DirectionalComplexityLevel,
+  DIRECTIONAL_COMPLEXITY_PRESETS,
+  getDirectionalComplexityPreset,
+  buildTolerancesFromComplexity,
+  buildDistanceConfigFromComplexity,
   getDirectionalTargets,
   getRandomizedFarDirectionalTargets,
   getCenterStartGateTarget,
@@ -492,6 +497,11 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
   );
 
   // Configurable hold durations + hit-zone sizes per target
+  const [complexityLevel, setComplexityLevel] = useState<DirectionalComplexityLevel>("medium");
+  const complexityPreset = useMemo(
+    () => getDirectionalComplexityPreset(complexityLevel),
+    [complexityLevel]
+  );
   const [customDurations, setCustomDurations] = useState<Record<DirectionalTargetName, number>>({
     ...DEFAULT_DIRECTIONAL_DURATIONS,
   });
@@ -500,8 +510,11 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
   });
   const [showDurationConfig, setShowDurationConfig] = useState(false);
   const targetConfigOverrides = useMemo(
-    () => ({ customTolerancesMm }),
-    [customTolerancesMm]
+    () => ({
+      ...buildDistanceConfigFromComplexity(complexityLevel),
+      customTolerancesMm,
+    }),
+    [complexityLevel, customTolerancesMm]
   );
 
   // Baseline calibration state (skipped — board origin used; kept for relative COP math)
@@ -1454,9 +1467,17 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
     });
   };
 
+  const applyComplexityLevel = (level: DirectionalComplexityLevel) => {
+    const preset = getDirectionalComplexityPreset(level);
+    setComplexityLevel(level);
+    setCustomDurations({ ...preset.durations });
+    setCustomTolerancesMm(buildTolerancesFromComplexity(level));
+  };
+
   const handleResetDurations = () => {
-    setCustomDurations({ ...DEFAULT_DIRECTIONAL_DURATIONS });
-    setCustomTolerancesMm({ ...DEFAULT_DIRECTIONAL_TOLERANCES_MM });
+    const preset = getDirectionalComplexityPreset(complexityLevel);
+    setCustomDurations({ ...preset.durations });
+    setCustomTolerancesMm(buildTolerancesFromComplexity(complexityLevel));
   };
 
   // Keep circle (and balloon) size in sync with mm tolerance — READY rebuilds
@@ -1970,11 +1991,12 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
     setCalibrationBaseline(skippedBaseline);
     pendingBaselineRef.current = skippedBaseline;
 
-    // Lock in a new random far target sequence for this session
+    // Lock in far target sequence for this session (order depends on difficulty)
     const randomized = getRandomizedFarDirectionalTargets(
       customDurations,
       skippedBaseline,
-      targetConfigOverrides
+      targetConfigOverrides,
+      { sequenceMode: complexityPreset.sequenceMode }
     );
     setTargets(randomized);
     targetsRef.current = randomized;
@@ -2219,7 +2241,9 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
         ? sessionTargets
         : targetsRef.current.length > 0
           ? targetsRef.current
-          : getRandomizedFarDirectionalTargets(customDurations, baseline, targetConfigOverrides);
+          : getRandomizedFarDirectionalTargets(customDurations, baseline, targetConfigOverrides, {
+              sequenceMode: complexityPreset.sequenceMode,
+            });
 
     const t0 = sharedT0Ms ?? syncEpochRef.current ?? Date.now();
     syncEpochRef.current = t0;
@@ -2931,7 +2955,7 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
         </div>
       )}
 
-      {/* Configurable Target Hold & Size Panel (Available in READY phase) */}
+      {/* Difficulty + Configurable Target Hold & Size (READY phase) */}
       {phase === "READY" && (
         <div
           className="medical-card"
@@ -2949,17 +2973,110 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
               display: "flex",
               alignItems: "center",
               justifyContent: "space-between",
-              cursor: "pointer",
+              flexWrap: "wrap",
+              gap: "12px",
             }}
-            onClick={() => setShowDurationConfig((prev) => !prev)}
           >
             <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
               <SlidersHorizontal size={18} color="var(--teal-primary)" />
               <span style={{ fontWeight: 800, fontSize: "0.875rem", color: "var(--text-main)" }}>
-                Configurable Target Hold & Size
+                Difficulty
               </span>
               <span style={{ fontSize: "0.6875rem", color: "var(--text-muted)" }}>
-                (Defaults: Hold 2–3s · Circle radius {DEFAULT_DIRECTIONAL_TOLERANCES_MM["SHIFT FORWARD"]} mm)
+                {complexityPreset.description}
+              </span>
+            </div>
+            <div
+              style={{
+                display: "inline-flex",
+                background: "#E2E8F0",
+                padding: "4px",
+                borderRadius: "10px",
+                gap: "4px",
+              }}
+            >
+              {(Object.keys(DIRECTIONAL_COMPLEXITY_PRESETS) as DirectionalComplexityLevel[]).map(
+                (level) => {
+                  const active = complexityLevel === level;
+                  const preset = DIRECTIONAL_COMPLEXITY_PRESETS[level];
+                  return (
+                    <button
+                      key={level}
+                      type="button"
+                      onClick={() => applyComplexityLevel(level)}
+                      style={{
+                        padding: "8px 14px",
+                        borderRadius: "8px",
+                        border: "none",
+                        fontSize: "0.8125rem",
+                        fontWeight: 700,
+                        cursor: "pointer",
+                        background: active ? "#0F766E" : "transparent",
+                        color: active ? "#FFFFFF" : "#64748B",
+                        boxShadow: active ? "0 1px 3px rgba(0,0,0,0.12)" : "none",
+                        transition: "all 0.15s ease",
+                      }}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                }
+              )}
+            </div>
+          </div>
+
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))",
+              gap: "8px",
+              fontSize: "0.6875rem",
+              color: "#475569",
+            }}
+          >
+            <div style={{ background: "#FFFFFF", border: "1px solid #E2E8F0", borderRadius: 8, padding: "8px 10px" }}>
+              <div style={{ fontWeight: 700, color: "#0F766E", marginBottom: 2 }}>Balloon radius</div>
+              {complexityPreset.toleranceMm} mm
+            </div>
+            <div style={{ background: "#FFFFFF", border: "1px solid #E2E8F0", borderRadius: 8, padding: "8px 10px" }}>
+              <div style={{ fontWeight: 700, color: "#0F766E", marginBottom: 2 }}>Hold time</div>
+              {complexityLevel === "easy"
+                ? "2 s"
+                : complexityLevel === "hard"
+                  ? "3–4 s"
+                  : "2–3 s"}
+            </div>
+            <div style={{ background: "#FFFFFF", border: "1px solid #E2E8F0", borderRadius: 8, padding: "8px 10px" }}>
+              <div style={{ fontWeight: 700, color: "#0F766E", marginBottom: 2 }}>Reach</div>
+              {complexityPreset.leftDistanceMm.toFixed(0)} × {complexityPreset.forwardDistanceMm.toFixed(0)} mm
+            </div>
+            <div style={{ background: "#FFFFFF", border: "1px solid #E2E8F0", borderRadius: 8, padding: "8px 10px" }}>
+              <div style={{ fontWeight: 700, color: "#0F766E", marginBottom: 2 }}>Sequence</div>
+              {complexityPreset.sequenceMode === "fixed"
+                ? "Fixed order"
+                : complexityPreset.sequenceMode === "full_shuffle"
+                  ? "Fully shuffled"
+                  : "Randomized"}
+            </div>
+          </div>
+
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              cursor: "pointer",
+              borderTop: "1px solid #E2E8F0",
+              paddingTop: 10,
+            }}
+            onClick={() => setShowDurationConfig((prev) => !prev)}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+              <span style={{ fontWeight: 800, fontSize: "0.8125rem", color: "var(--text-main)" }}>
+                Fine-tune Hold & Size
+              </span>
+              <span style={{ fontSize: "0.6875rem", color: "var(--text-muted)" }}>
+                (Optional overrides after choosing difficulty)
               </span>
             </div>
             <div
@@ -3132,7 +3249,7 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
                   className="btn-ghost"
                   style={{ fontSize: "0.75rem", padding: "4px 8px" }}
                 >
-                  Reset to Defaults
+                  Reset to {complexityPreset.label}
                 </button>
               </div>
             </div>
