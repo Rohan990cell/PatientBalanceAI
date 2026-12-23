@@ -43,7 +43,7 @@ function shade(hex: string, amount: number): string {
  * Balloon that fills the tolerance zone. Inflates while COP is inside;
  * pops on achieve. Bright center crosshair so the person always sees the aim point.
  */
-export const DirectionalTargetBalloon: React.FC<DirectionalTargetBalloonProps> = ({
+export const DirectionalTargetBalloon: React.FC<DirectionalTargetBalloonProps> = React.memo(({
   id,
   label,
   color,
@@ -140,7 +140,8 @@ export const DirectionalTargetBalloon: React.FC<DirectionalTargetBalloonProps> =
           transformOrigin: "center center",
           transition: isPopping
             ? "none"
-            : "transform 120ms cubic-bezier(0.2, 0.9, 0.3, 1)",
+            : "transform 110ms cubic-bezier(0.2, 0.9, 0.3, 1)",
+          willChange: "transform",
           opacity: isPopping ? undefined : isCompleted ? 0.55 : 1,
           zIndex: 5,
           display: "flex",
@@ -251,4 +252,4 @@ export const DirectionalTargetBalloon: React.FC<DirectionalTargetBalloonProps> =
       )}
     </div>
   );
-};
+});

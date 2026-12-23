@@ -124,6 +124,143 @@ import {
   DirectionalTargetBalloon,
   BalloonBurstParticle,
 } from "./DirectionalTargetBalloon";
+import {
+  DEFAULT_HARDWARE_STALE_MS,
+  isHardwareStreamStale,
+  LiveCopVisualInterpolator,
+  resolveGenuineCopInput,
+} from "../../utils/directionalLiveCopVisual";
+
+const EMPTY_BURST_PARTICLES: BalloonBurstParticle[] = [];
+
+const COP_BALL_WRAPPER_STYLE: React.CSSProperties = {
+  position: "absolute",
+  left: "50%",
+  top: "50%",
+  transform: "translate3d(-50%, -50%, 0)",
+  pointerEvents: "none",
+  zIndex: 6,
+  willChange: "left, top, transform, opacity",
+};
+
+const BALLOON_KEYFRAMES_STYLE = (
+  <style>{`
+    @keyframes dirBalloonBurst {
+      from { transform: translate(0, 0) scale(1); opacity: 1; }
+      to { transform: translate(var(--p-dx), var(--p-dy)) scale(0); opacity: 0; }
+    }
+    @keyframes dirBalloonPopBody {
+      0% { transform: scale(2.7); opacity: 1; }
+      45% { transform: scale(3.3); opacity: 0.85; }
+      100% { transform: scale(0.2); opacity: 0; }
+    }
+    .dir-balloon-popping {
+      animation: dirBalloonPopBody 0.45s ease-out forwards !important;
+    }
+    @keyframes dirRewardPop {
+      0% { transform: translate(-50%, -40%) scale(0.35); opacity: 0; }
+      18% { transform: translate(-50%, -85%) scale(1.18); opacity: 1; }
+      35% { transform: translate(-50%, -105%) scale(1); opacity: 1; }
+      100% { transform: translate(-50%, -175%) scale(0.92); opacity: 0; }
+    }
+    .dir-reward-popup {
+      animation: dirRewardPop 1.7s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+      pointer-events: none;
+    }
+  `}</style>
+);
+
+const CenterAxisOverlay = React.memo(() => (
+  <div
+    style={{
+      position: "absolute",
+      left: "50%",
+      top: "50%",
+      transform: "translate(-50%, -50%)",
+      width: 96,
+      height: 96,
+      pointerEvents: "none",
+      zIndex: 5,
+    }}
+    aria-hidden
+  >
+    <svg width="96" height="96" viewBox="0 0 96 96" style={{ display: "block", overflow: "visible" }}>
+      <defs>
+        <marker
+          id="cop-axis-arrow-x"
+          markerWidth="7"
+          markerHeight="7"
+          refX="5"
+          refY="3.5"
+          orient="auto"
+        >
+          <path d="M0,0 L7,3.5 L0,7 Z" fill="#0F172A" />
+        </marker>
+        <marker
+          id="cop-axis-arrow-y"
+          markerWidth="7"
+          markerHeight="7"
+          refX="5"
+          refY="3.5"
+          orient="auto"
+        >
+          <path d="M0,0 L7,3.5 L0,7 Z" fill="#0F172A" />
+        </marker>
+      </defs>
+      {/* Crosshair through origin */}
+      <line
+        x1="10"
+        y1="48"
+        x2="86"
+        y2="48"
+        stroke="rgba(15, 23, 42, 0.55)"
+        strokeWidth="1.5"
+        markerEnd="url(#cop-axis-arrow-x)"
+      />
+      <line
+        x1="48"
+        y1="86"
+        x2="48"
+        y2="10"
+        stroke="rgba(15, 23, 42, 0.55)"
+        strokeWidth="1.5"
+        markerEnd="url(#cop-axis-arrow-y)"
+      />
+      {/* Origin dot = (0,0) in COP space */}
+      <circle cx="48" cy="48" r="3.2" fill="#0F172A" stroke="#FFFFFF" strokeWidth="1.5" />
+      <text
+        x="54"
+        y="62"
+        fill="#0F172A"
+        fontSize="9"
+        fontWeight="800"
+        fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+      >
+        (0,0)
+      </text>
+      <text
+        x="78"
+        y="44"
+        fill="#0F172A"
+        fontSize="10"
+        fontWeight="800"
+        fontFamily="ui-sans-serif, system-ui, sans-serif"
+      >
+        +X
+      </text>
+      <text
+        x="52"
+        y="16"
+        fill="#0F172A"
+        fontSize="10"
+        fontWeight="800"
+        fontFamily="ui-sans-serif, system-ui, sans-serif"
+      >
+        +Y
+      </text>
+    </svg>
+  </div>
+));
 
 interface DirectionalWeightShiftExerciseProps {
   patient?: PatientProfile;
@@ -560,11 +697,32 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
     }
   };
 
-  // Timing
-  const [elapsedMs, setElapsedMs] = useState(0);
+  // Timing (keep ms accuracy in ref; update React display state only at 1 Hz to avoid 10 Hz re-renders)
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const elapsedMsRef = useRef(0);
   const timerRef = useRef<any>(null);
   const distanceSamplesRef = useRef<number[]>([]);
   const isAdvancingRef = useRef(false);
+  const isMountedRef = useRef(true);
+  const recordingStartTimerRef = useRef<number | null>(null);
+  const advanceTargetTimerRef = useRef<number | null>(null);
+  const centerAdvanceTimerRef = useRef<number | null>(null);
+  const resultScrollContainerRef = useRef<HTMLDivElement | null>(null);
+
+  const clearPendingTransitionTimers = () => {
+    if (recordingStartTimerRef.current !== null) {
+      window.clearTimeout(recordingStartTimerRef.current);
+      recordingStartTimerRef.current = null;
+    }
+    if (advanceTargetTimerRef.current !== null) {
+      window.clearTimeout(advanceTargetTimerRef.current);
+      advanceTargetTimerRef.current = null;
+    }
+    if (centerAdvanceTimerRef.current !== null) {
+      window.clearTimeout(centerAdvanceTimerRef.current);
+      centerAdvanceTimerRef.current = null;
+    }
+  };
 
   // Final Result
   const [finalResult, setFinalResult] = useState<DirectionalExerciseResult | null>(null);
@@ -579,19 +737,32 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
     }
   }, [phase, onResultFullScreenChange]);
 
-  // Clean-up on unmount ensures sidebar is always restored
+  // Clean-up on unmount ensures sidebar is always restored and all timers/recorders stop cleanly
   useEffect(() => {
+    isMountedRef.current = true;
     const balloonAudio = balloonAudioRef.current;
     const regionRecorder = regionRecorderRef.current;
     return () => {
+      isMountedRef.current = false;
       onResultFullScreenChange?.(false);
       balloonAudio.dispose();
-      if (rewardPopupTimerRef.current) clearTimeout(rewardPopupTimerRef.current);
+      clearPendingTransitionTimers();
+      if (rewardPopupTimerRef.current) {
+        clearTimeout(rewardPopupTimerRef.current);
+        rewardPopupTimerRef.current = null;
+      }
       if (regionRecorder.isRecording) {
         void regionRecorder.stop({ save: true, filename: `PatientBalanceAI_Exercise_${Date.now()}` });
       }
     };
   }, [onResultFullScreenChange]);
+
+  // Ensure Result Screen always opens scrolled cleanly to top
+  useEffect(() => {
+    if (phase === "COMPLETED" && resultScrollContainerRef.current) {
+      resultScrollContainerRef.current.scrollTop = 0;
+    }
+  }, [phase]);
 
   const persistSessionVideo = async (tag: string) => {
     if (!regionRecorderRef.current.isRecording || sessionVideoSavingRef.current) return;
@@ -609,8 +780,14 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
   };
 
   const beginSilentSessionRecording = () => {
-    // Wait one frame so the instruction + board + camera layout is mounted
-    window.setTimeout(() => {
+    if (recordingStartTimerRef.current !== null) {
+      window.clearTimeout(recordingStartTimerRef.current);
+      recordingStartTimerRef.current = null;
+    }
+    // Wait briefly so the instruction + board + camera layout is mounted
+    recordingStartTimerRef.current = window.setTimeout(() => {
+      recordingStartTimerRef.current = null;
+      if (!isMountedRef.current) return;
       const el = exerciseRecordRegionRef.current;
       if (!el) return;
       void regionRecorderRef.current.start(el);
@@ -671,68 +848,72 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
 
   const isRealConnected = !isSimulationMode && Boolean(hardwareStatus.isConnected && hardwareReading);
 
-  // 4-Load-Cell COP Calculation for Real Hardware
-  const loadCellCop = useMemo(() => {
-    if (isSimulationMode || !isRealConnected || !hardwareReading) {
-      return null;
+  // Track latest genuine arrival time of physical hardware packets (detect silent HID/BT stalls)
+  const lastPacketArrivalMsRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (isSimulationMode || !hardwareStatus.isConnected || !hardwareReading) {
+      lastPacketArrivalMsRef.current = null;
+      return;
     }
-    return calculateCopFromLoadCells(
-      hardwareReading.frontLeft,
-      hardwareReading.frontRight,
-      hardwareReading.backLeft,
-      hardwareReading.backRight
-    );
-  }, [isSimulationMode, isRealConnected, hardwareReading]);
+    lastPacketArrivalMsRef.current = Date.now();
+  }, [isSimulationMode, hardwareStatus.isConnected, hardwareReading]);
 
-  // Raw physical sensor COP
-  const rawLiveCopX = isSimulationMode
-    ? simCop.x
-    : loadCellCop && loadCellCop.isValid
-      ? loadCellCop.copX
-      : hardwareReading
-        ? hardwareReading.copX
-        : null;
+  // Strict hardware & simulation sensor validation (rejects unloaded <10kg, NaN, negative, disconnected, or stale packets)
+  const resolvedGenuineCop = useMemo(() => {
+    return resolveGenuineCopInput({
+      isSimulationMode,
+      simCopX: simCop.x,
+      simCopY: simCop.y,
+      isHardwareConnected: isRealConnected,
+      reading: hardwareReading,
+      nowMs: Date.now(),
+      staleThresholdMs: DEFAULT_HARDWARE_STALE_MS,
+    });
+  }, [isSimulationMode, simCop.x, simCop.y, isRealConnected, hardwareReading]);
 
-  const rawLiveCopY = isSimulationMode
-    ? simCop.y
-    : loadCellCop && loadCellCop.isValid
-      ? loadCellCop.copY
-      : hardwareReading
-        ? hardwareReading.copY
-        : null;
+  const rawLiveCopX = resolvedGenuineCop.isValid ? resolvedGenuineCop.copX : null;
+  const rawLiveCopY = resolvedGenuineCop.isValid ? resolvedGenuineCop.copY : null;
+  const liveWeight = isSimulationMode ? 68.4 : resolvedGenuineCop.totalWeight;
 
-  const liveWeight = isSimulationMode
-    ? 68.4
-    : loadCellCop && loadCellCop.isValid
-      ? loadCellCop.totalWeight
-      : hardwareReading
-        ? hardwareReading.totalWeight
-        : null;
-
-  // Low-latency rolling filter to reduce sensor ADC micro-jitter (window size: 4 samples ~80ms)
+  // Low-latency rolling filter for clinical/target detection (window size: 4 samples)
+  // Deduplicated by packetKey so StrictMode double-renders never push duplicate samples.
   const rollingFilterRef = useRef<CopRollingFilter>(new CopRollingFilter(4));
+  const lastFilteredPacketKeyRef = useRef<string>("");
+  const lastFilteredOutputRef = useRef<{ x: number | null; y: number | null; weight: number | null }>({
+    x: null,
+    y: null,
+    weight: null,
+  });
 
-  // Filtered raw COP coordinates to eliminate ADC micro-jitter
+  // Filtered raw COP coordinates (used strictly for clinical target detection, hold timers & reporting)
   const filteredRawCop = useMemo(() => {
-    if (rawLiveCopX === null || rawLiveCopY === null || liveWeight === null) {
+    if (!resolvedGenuineCop.isValid || rawLiveCopX === null || rawLiveCopY === null || liveWeight === null) {
       rollingFilterRef.current.reset();
-      return { x: null, y: null, weight: null };
+      lastFilteredPacketKeyRef.current = "";
+      lastFilteredOutputRef.current = { x: null, y: null, weight: null };
+      return lastFilteredOutputRef.current;
     }
+
+    if (lastFilteredPacketKeyRef.current === resolvedGenuineCop.packetKey) {
+      return lastFilteredOutputRef.current;
+    }
+
+    lastFilteredPacketKeyRef.current = resolvedGenuineCop.packetKey;
     const filtered = rollingFilterRef.current.pushSample(
       Date.now(),
       rawLiveCopX,
       rawLiveCopY,
       liveWeight
     );
-    return {
+    lastFilteredOutputRef.current = {
       x: filtered.filteredX ?? rawLiveCopX,
       y: filtered.filteredY ?? rawLiveCopY,
       weight: filtered.filteredWeight ?? liveWeight,
     };
-  }, [rawLiveCopX, rawLiveCopY, liveWeight]);
+    return lastFilteredOutputRef.current;
+  }, [resolvedGenuineCop.isValid, resolvedGenuineCop.packetKey, rawLiveCopX, rawLiveCopY, liveWeight]);
 
-  // Relative COP relative to calibrated neutral baseline (X0, Y0)
-  // When baseline is established, neutral stance is strictly (0, 0)
+  // Relative COP relative to calibrated neutral baseline (X0, Y0) — CLINICAL / TARGET DETECTION
   const relativeCop = useMemo(() => {
     return calculateRelativeCop(filteredRawCop.x, filteredRawCop.y, calibrationBaseline);
   }, [filteredRawCop.x, filteredRawCop.y, calibrationBaseline]);
@@ -740,17 +921,49 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
   const liveCopX = relativeCop.relCopX;
   const liveCopY = relativeCop.relCopY;
 
-  // Real-time ball position — DOM-updated (no React setState) ~30fps
-  const lastBallUpdateRef = useRef(0);
-  const visualBallPosRef = useRef({ xPercent: 50.0, yPercent: 50.0 });
+  // Instantaneous Relative COP for the VISUAL COP ball (avoids 4-sample rolling average delay;
+  // visually smoothed via 60 FPS exponential RAF interpolator without touching clinical COP).
+  const visualRelativeCop = useMemo(() => {
+    if (!resolvedGenuineCop.isValid || rawLiveCopX === null || rawLiveCopY === null) {
+      return { relCopX: null, relCopY: null };
+    }
+    return calculateRelativeCop(rawLiveCopX, rawLiveCopY, calibrationBaseline);
+  }, [resolvedGenuineCop.isValid, rawLiveCopX, rawLiveCopY, calibrationBaseline]);
 
-  // Compute visual coordinates using existing canonical mapCopToBoard
-  const targetBoardCoords = useMemo(() => {
-    if (liveCopX === null || liveCopY === null) {
+  const visualInterpolatorRef = useRef<LiveCopVisualInterpolator>(new LiveCopVisualInterpolator());
+  const visualBallPosRef = useRef({ xPercent: 50.0, yPercent: 50.0 });
+  const latestVisualGoalRef = useRef<{ xPercent: number; yPercent: number; active: boolean }>({
+    xPercent: 50.0,
+    yPercent: 50.0,
+    active: false,
+  });
+
+  const visualBoardCoords = useMemo(() => {
+    if (visualRelativeCop.relCopX === null || visualRelativeCop.relCopY === null) {
       return { xPercent: 50.0, yPercent: 50.0 };
     }
-    return mapCopToBoard(liveCopX, liveCopY);
-  }, [liveCopX, liveCopY]);
+    return mapCopToBoard(visualRelativeCop.relCopX, visualRelativeCop.relCopY);
+  }, [visualRelativeCop.relCopX, visualRelativeCop.relCopY]);
+
+  const hasValidVisualCop = Boolean(
+    (isRealConnected || isSimulationMode) &&
+      resolvedGenuineCop.isValid &&
+      visualRelativeCop.relCopX !== null &&
+      visualRelativeCop.relCopY !== null
+  );
+
+  // Immediately publish latest valid COP coordinates to visual goal ref (zero dropped updates)
+  latestVisualGoalRef.current = hasValidVisualCop
+    ? {
+        xPercent: visualBoardCoords.xPercent,
+        yPercent: visualBoardCoords.yPercent,
+        active: true,
+      }
+    : {
+        xPercent: 50.0,
+        yPercent: 50.0,
+        active: false,
+      };
 
   const paintRecordBoardCanvas = () => {
     const canvas = recordBoardCanvasRef.current;
@@ -766,30 +979,25 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
     paintLiveInstructionsRecord(canvas, snap);
   };
 
-  // Imperative ball position — avoids an extra setState on top of hardware updates
-  useEffect(() => {
+  // Sync COP ball DOM immediately when marker mounts or transitions from waiting -> active
+  useLayoutEffect(() => {
     const el = copBallRef.current;
-    if ((!isRealConnected && !isSimulationMode) || liveCopX === null || liveCopY === null) {
+    if (!el) return;
+    if (!hasValidVisualCop) {
+      visualInterpolatorRef.current.reset();
       visualBallPosRef.current = { xPercent: 50.0, yPercent: 50.0 };
-      if (el) {
-        el.style.left = "50%";
-        el.style.top = "50%";
-      }
-      paintRecordBoardCanvas();
+      el.style.left = "50%";
+      el.style.top = "50%";
+      el.style.opacity = "0";
       return;
     }
-    const now = Date.now();
-    if (now - lastBallUpdateRef.current < 32) return;
-    lastBallUpdateRef.current = now;
-    const xPercent = Math.max(5, Math.min(95, targetBoardCoords.xPercent));
-    const yPercent = Math.max(8, Math.min(92, targetBoardCoords.yPercent));
-    visualBallPosRef.current = { xPercent, yPercent };
-    if (el) {
-      el.style.left = `${xPercent}%`;
-      el.style.top = `${yPercent}%`;
-    }
-    paintRecordBoardCanvas();
-  }, [isRealConnected, isSimulationMode, liveCopX, liveCopY, targetBoardCoords.xPercent, targetBoardCoords.yPercent]);
+    const stepped = visualInterpolatorRef.current.step(0.016, visualBoardCoords, true);
+    visualBallPosRef.current = { xPercent: stepped.xPercent, yPercent: stepped.yPercent };
+    el.style.left = `${stepped.xPercent.toFixed(3)}%`;
+    el.style.top = `${stepped.yPercent.toFixed(3)}%`;
+    el.style.opacity = "1";
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hasValidVisualCop, phase]);
 
   // Guidance evaluation — require patient load so empty-board COP (0,0) cannot count as on-target
   const isWithinTargetZone = useMemo(() => {
@@ -966,12 +1174,18 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
     simTargetGoalRef.current = { x: 0.0, y: 0.0 };
   };
 
-  // Active Session Timer
+  // Active Session Timer (updates display state at 1 Hz; preserves ms accuracy in ref)
   useEffect(() => {
     if (phase === "ACTIVE") {
+      let lastTickMs = Date.now();
       timerRef.current = setInterval(() => {
-        setElapsedMs((prev) => prev + 100);
-      }, 100);
+        const now = Date.now();
+        const dt = Math.max(0, Math.min(1000, now - lastTickMs));
+        lastTickMs = now;
+        elapsedMsRef.current += dt;
+        const wholeSec = Math.floor(elapsedMsRef.current / 1000);
+        setElapsedSeconds((prev) => (prev === wholeSec ? prev : wholeSec));
+      }, 250);
     } else {
       if (timerRef.current) {
         clearInterval(timerRef.current);
@@ -1110,41 +1324,6 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
     regionRecorderRef.current.invalidateChrome();
   }, [currentTargetIndex, phase]);
 
-  useEffect(() => {
-    if (phase !== "ACTIVE" || (!isRealConnected && !isSimulationMode) || liveCopX === null || liveCopY === null) {
-      return;
-    }
-
-    const xPercent = targetBoardCoords.xPercent;
-    const yPercent = targetBoardCoords.yPercent;
-    const last = lastTrailPointRef.current;
-    if (last) {
-      const dx = xPercent - last.xPercent;
-      const dy = yPercent - last.yPercent;
-      // Require a clearer move before adding (~1.2% board) so the tail stays short
-      if (dx * dx + dy * dy < 1.44) return;
-    }
-
-    const pt = { xPercent, yPercent };
-    lastTrailPointRef.current = pt;
-    const pts = activeTrailPointsRef.current;
-    pts.push(pt);
-    if (pts.length > MAX_LIVE_TRAIL_POINTS) {
-      activeTrailPointsRef.current = pts.slice(pts.length - MAX_LIVE_TRAIL_POINTS);
-    }
-
-    const poly = trailPolylineRef.current;
-    if (poly) {
-      poly.setAttribute(
-        "points",
-        activeTrailPointsRef.current
-          .map((p) => `${p.xPercent.toFixed(1)},${p.yPercent.toFixed(1)}`)
-          .join(" ")
-      );
-    }
-    paintRecordBoardCanvas();
-  }, [phase, isRealConnected, isSimulationMode, liveCopX, liveCopY, targetBoardCoords.xPercent, targetBoardCoords.yPercent]);
-
   // Distinct RGB per target step (1–6 + Target 0 center)
   const PATH_STEP_COLORS = [
     "#E11D48", // 1 rose
@@ -1223,23 +1402,121 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
     ).toFixed(1)}s / ${requiredHoldSec}s`,
   };
 
+  // Unified 60 FPS live visual COP & trail + 20 FPS recorder canvas loop (active only during live phases)
+  const isLiveAnimationPhase =
+    phase === "CALIBRATING" ||
+    phase === "CENTER_HOLD" ||
+    phase === "ACTIVE" ||
+    phase === "PAUSED";
+  const isSimulationModeRef = useRef(isSimulationMode);
+  isSimulationModeRef.current = isSimulationMode;
+  const phaseRef = useRef(phase);
+  phaseRef.current = phase;
+  const isRealConnectedRef = useRef(isRealConnected);
+  isRealConnectedRef.current = isRealConnected;
+
   useEffect(() => {
-    let raf = 0;
+    if (!isLiveAnimationPhase) {
+      visualInterpolatorRef.current.reset();
+      return;
+    }
+
+    let rafId = 0;
     let alive = true;
-    const tick = () => {
+    let lastRafMs = performance.now();
+    let lastRecorderPaintMs = 0;
+    let lastAppliedX = Number.NaN;
+    let lastAppliedY = Number.NaN;
+    let lastAppliedVisible: boolean | null = null;
+
+    const tick = (nowRafMs: number) => {
       if (!alive) return;
-      if (regionRecorderRef.current.isRecording) {
+      const dtSeconds = Math.max(0.001, Math.min(0.06, (nowRafMs - lastRafMs) / 1000));
+      lastRafMs = nowRafMs;
+
+      const goal = latestVisualGoalRef.current;
+      const streamStale =
+        !isSimulationModeRef.current &&
+        isRealConnectedRef.current &&
+        isHardwareStreamStale(
+          lastPacketArrivalMsRef.current,
+          Date.now(),
+          DEFAULT_HARDWARE_STALE_MS
+        );
+
+      const stepped = visualInterpolatorRef.current.step(
+        dtSeconds,
+        goal,
+        goal.active && !streamStale
+      );
+
+      visualBallPosRef.current.xPercent = stepped.xPercent;
+      visualBallPosRef.current.yPercent = stepped.yPercent;
+
+      const ballEl = copBallRef.current;
+      if (ballEl) {
+        if (stepped.visible !== lastAppliedVisible) {
+          ballEl.style.opacity = stepped.visible ? "1" : "0";
+          lastAppliedVisible = stepped.visible;
+        }
+        if (
+          stepped.visible &&
+          (Number.isNaN(lastAppliedX) ||
+            Math.abs(stepped.xPercent - lastAppliedX) >= 0.008 ||
+            Math.abs(stepped.yPercent - lastAppliedY) >= 0.008)
+        ) {
+          ballEl.style.left = `${stepped.xPercent.toFixed(3)}%`;
+          ballEl.style.top = `${stepped.yPercent.toFixed(3)}%`;
+          lastAppliedX = stepped.xPercent;
+          lastAppliedY = stepped.yPercent;
+        }
+      }
+
+      if (phaseRef.current === "ACTIVE" && stepped.visible) {
+        const lastPt = lastTrailPointRef.current;
+        if (!lastPt) {
+          const pt = { xPercent: stepped.xPercent, yPercent: stepped.yPercent };
+          lastTrailPointRef.current = pt;
+          activeTrailPointsRef.current.push(pt);
+        } else {
+          const dx = stepped.xPercent - lastPt.xPercent;
+          const dy = stepped.yPercent - lastPt.yPercent;
+          if (dx * dx + dy * dy >= 1.44) {
+            const pt = { xPercent: stepped.xPercent, yPercent: stepped.yPercent };
+            lastTrailPointRef.current = pt;
+            const pts = activeTrailPointsRef.current;
+            pts.push(pt);
+            if (pts.length > MAX_LIVE_TRAIL_POINTS) {
+              activeTrailPointsRef.current = pts.slice(pts.length - MAX_LIVE_TRAIL_POINTS);
+            }
+            const poly = trailPolylineRef.current;
+            if (poly) {
+              poly.setAttribute(
+                "points",
+                activeTrailPointsRef.current
+                  .map((p) => `${p.xPercent.toFixed(1)},${p.yPercent.toFixed(1)}`)
+                  .join(" ")
+              );
+            }
+          }
+        }
+      }
+
+      if (regionRecorderRef.current.isRecording && nowRafMs - lastRecorderPaintMs >= 48) {
+        lastRecorderPaintMs = nowRafMs;
         paintRecordBoardCanvas();
         paintRecordInstructionsCanvas();
       }
-      raf = requestAnimationFrame(tick);
+
+      rafId = window.requestAnimationFrame(tick);
     };
-    raf = requestAnimationFrame(tick);
+
+    rafId = window.requestAnimationFrame(tick);
     return () => {
       alive = false;
-      cancelAnimationFrame(raf);
+      window.cancelAnimationFrame(rafId);
     };
-  }, []);
+  }, [isLiveAnimationPhase]);
 
   /**
    * Split COP trail into travel (solid) vs inside-target (dotted).
@@ -1794,7 +2071,13 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
           rewardPopupTimerRef.current = null;
         }, 1800);
 
-        setTimeout(() => {
+        if (advanceTargetTimerRef.current !== null) {
+          window.clearTimeout(advanceTargetTimerRef.current);
+          advanceTargetTimerRef.current = null;
+        }
+        advanceTargetTimerRef.current = window.setTimeout(() => {
+          advanceTargetTimerRef.current = null;
+          if (!isMountedRef.current) return;
           setShowGoodBadge(false);
           setHoldProgress(0);
           setPoppingTargetId(null);
@@ -1868,12 +2151,14 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
     // In Simulation Mode, isRealHardware is strictly FALSE so simulated data is never mixed with clinical history
     const isAuthenticRealHardware = !isSimulationMode && isRealConnected;
 
+    const finalElapsedMs = elapsedMsRef.current;
+
     const summary: DirectionalWeightShiftSessionSummary = {
       ...calculateDirectionalSessionSummary({
         sessionId: `session-dir-${isSimulationMode ? "sim" : "real"}-${Date.now()}`,
         patientId: isSimulationMode ? "SIM-TEST" : (patient?.id || patient?.medicalRecordNumber || "P-DEFAULT"),
         patientName: isSimulationMode ? "Simulated Test Patient" : (patient?.fullName || "Unspecified Patient"),
-        startTime: sessionStartTimeRef.current || (Date.now() - elapsedMs),
+        startTime: sessionStartTimeRef.current || (Date.now() - finalElapsedMs),
         endTime: Date.now(),
         targets: assessmentsWithHoldFrames,
         isRealHardware: isAuthenticRealHardware,
@@ -1886,13 +2171,13 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
     const result = calculateDirectionalExerciseResult({
       completedTargets: finalCount,
       totalTargets: targets.length,
-      elapsedMs,
+      elapsedMs: finalElapsedMs,
       distanceSamples: distanceSamplesRef.current,
       isConnected: isAuthenticRealHardware,
       targetAssessments: finalizedAssessments,
       patientId: isSimulationMode ? "SIM-TEST" : patient?.id,
       patientName: isSimulationMode ? "Simulated Test Patient" : patient?.fullName,
-      startTime: sessionStartTimeRef.current || (Date.now() - elapsedMs),
+      startTime: sessionStartTimeRef.current || (Date.now() - finalElapsedMs),
       endTime: Date.now(),
       calibrationBaseline: calibrationBaseline || undefined,
     });
@@ -2155,7 +2440,13 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
           );
         }
 
-        window.setTimeout(() => {
+        if (centerAdvanceTimerRef.current !== null) {
+          window.clearTimeout(centerAdvanceTimerRef.current);
+          centerAdvanceTimerRef.current = null;
+        }
+        centerAdvanceTimerRef.current = window.setTimeout(() => {
+          centerAdvanceTimerRef.current = null;
+          if (!isMountedRef.current) return;
           setPoppingTargetId(null);
           setBalloonBurstParticles([]);
 
@@ -2305,6 +2596,11 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
   };
 
   const handleRestart = () => {
+    clearPendingTransitionTimers();
+    if (rewardPopupTimerRef.current) {
+      clearTimeout(rewardPopupTimerRef.current);
+      rewardPopupTimerRef.current = null;
+    }
     onResultFullScreenChange?.(false);
     void persistSessionVideo(`partial_${Date.now()}`);
     setPhase("READY");
@@ -2323,13 +2619,22 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
     });
     calibrationCollectorRef.current.reset();
     rollingFilterRef.current.reset();
+    lastFilteredPacketKeyRef.current = "";
+    lastFilteredOutputRef.current = { x: null, y: null, weight: null };
+    lastPacketArrivalMsRef.current = null;
+    visualInterpolatorRef.current.reset();
+    visualBallPosRef.current = { xPercent: 50.0, yPercent: 50.0 };
+    latestVisualGoalRef.current = { xPercent: 50.0, yPercent: 50.0, active: false };
     setCurrentTargetIndex(0);
     setHoldProgress(0);
     setCenterHoldProgress(0);
     setShowGoodBadge(false);
     setCompletedCount(0);
-    setElapsedMs(0);
-    setTargets(getDirectionalTargets(customDurations, targetConfigOverrides, null));
+    elapsedMsRef.current = 0;
+    setElapsedSeconds(0);
+    const resetTargets = getDirectionalTargets(customDurations, targetConfigOverrides, null);
+    setTargets(resetTargets);
+    targetsRef.current = resetTargets;
     distanceSamplesRef.current = [];
     clearActiveTrail();
     isAdvancingRef.current = false;
@@ -2357,7 +2662,7 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
     setSimCop({ x: 0.0, y: 0.0 });
     simTargetGoalRef.current = null;
     keysPressedRef.current = {};
-    trackersRef.current = targets.map((t) => new DirectionalTargetTracker(t));
+    trackersRef.current = resetTargets.map((t) => new DirectionalTargetTracker(t));
   };
 
   const handleExportPdf = async () => {
@@ -2412,29 +2717,52 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
     phase === "CALIBRATING";
   return (
     <div
-      style={{
-        width: "100%",
-        maxWidth: phase === "COMPLETED" || isLiveStage ? "100%" : "980px",
-        margin: "0 auto",
-        display: "flex",
-        flexDirection: "column",
-        gap: phase === "COMPLETED" ? "20px" : "18px",
-        padding: phase === "COMPLETED" ? "20px 32px 64px 32px" : isLiveStage ? "8px 0 32px 0" : "10px 0 40px 0",
-        boxSizing: "border-box",
-        minHeight: phase === "COMPLETED" ? "100vh" : undefined,
-      }}
+      data-testid={phase === "COMPLETED" ? "directional-result-fullscreen-shell" : undefined}
+      style={
+        phase === "COMPLETED"
+          ? {
+              width: "100%",
+              height: "100%",
+              minHeight: 0,
+              flex: 1,
+              display: "flex",
+              flexDirection: "column",
+              overflow: "hidden",
+              background: "var(--bg-app, #F8FAF9)",
+              boxSizing: "border-box",
+            }
+          : {
+              width: "100%",
+              maxWidth: isLiveStage ? "100%" : "980px",
+              margin: "0 auto",
+              display: "flex",
+              flexDirection: "column",
+              gap: "18px",
+              padding: isLiveStage ? "8px 0 32px 0" : "10px 0 40px 0",
+              boxSizing: "border-box",
+            }
+      }
     >
       {/* Top Header Card */}
       {phase === "COMPLETED" ? (
         <div
+          style={{
+            flexShrink: 0,
+            padding: "14px 28px 10px 28px",
+            background: "var(--bg-app, #F8FAF9)",
+            borderBottom: "1px solid #E2E8F0",
+            zIndex: 10,
+          }}
+        >
+        <div
           className="medical-card"
           style={{
-            padding: "16px 28px",
+            padding: "14px 24px",
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
             flexWrap: "wrap",
-            gap: "16px",
+            gap: "14px",
             background: "#FFFFFF",
             border: "1px solid var(--border-light)",
             borderLeft: "6px solid var(--teal-primary, #0D9488)",
@@ -2571,6 +2899,7 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
             </button>
           </div>
         </div>
+        </div>
       ) : (
         <div
           className="medical-card"
@@ -2705,7 +3034,7 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
                   color: "var(--text-main)",
                 }}
               >
-                {formatSessionTime(Math.round(elapsedMs / 1000))}
+                {formatSessionTime(elapsedSeconds)}
               </span>
             </div>
           </div>
@@ -2816,7 +3145,7 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
       )}
 
       {/* Persistent Simulation Mode Notification Banner throughout active exercise */}
-      {isSimulationMode && (
+      {phase !== "COMPLETED" && isSimulationMode && (
         <div
           style={{
             padding: "14px 20px",
@@ -2862,7 +3191,7 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
       )}
 
       {/* Disconnection Warning Banner if board is not connected (Real Hardware Mode only) */}
-      {!isSimulationMode && !isRealConnected && (
+      {phase !== "COMPLETED" && !isSimulationMode && !isRealConnected && (
         <div
           style={{
             padding: "14px 20px",
@@ -3932,122 +4261,11 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
 
                   {/* Coordinate origin (0,0) + clear X/Y axes at board center */}
                   {(phase === "CENTER_HOLD" || phase === "ACTIVE" || phase === "PAUSED") && (
-                    <div
-                      style={{
-                        position: "absolute",
-                        left: "50%",
-                        top: "50%",
-                        transform: "translate(-50%, -50%)",
-                        width: 96,
-                        height: 96,
-                        pointerEvents: "none",
-                        zIndex: 5,
-                      }}
-                      aria-hidden
-                    >
-                      <svg width="96" height="96" viewBox="0 0 96 96" style={{ display: "block", overflow: "visible" }}>
-                        <defs>
-                          <marker
-                            id="cop-axis-arrow-x"
-                            markerWidth="7"
-                            markerHeight="7"
-                            refX="5"
-                            refY="3.5"
-                            orient="auto"
-                          >
-                            <path d="M0,0 L7,3.5 L0,7 Z" fill="#0F172A" />
-                          </marker>
-                          <marker
-                            id="cop-axis-arrow-y"
-                            markerWidth="7"
-                            markerHeight="7"
-                            refX="5"
-                            refY="3.5"
-                            orient="auto"
-                          >
-                            <path d="M0,0 L7,3.5 L0,7 Z" fill="#0F172A" />
-                          </marker>
-                        </defs>
-                        {/* Crosshair through origin */}
-                        <line
-                          x1="10"
-                          y1="48"
-                          x2="86"
-                          y2="48"
-                          stroke="rgba(15, 23, 42, 0.55)"
-                          strokeWidth="1.5"
-                          markerEnd="url(#cop-axis-arrow-x)"
-                        />
-                        <line
-                          x1="48"
-                          y1="86"
-                          x2="48"
-                          y2="10"
-                          stroke="rgba(15, 23, 42, 0.55)"
-                          strokeWidth="1.5"
-                          markerEnd="url(#cop-axis-arrow-y)"
-                        />
-                        {/* Origin dot = (0,0) in COP space */}
-                        <circle cx="48" cy="48" r="3.2" fill="#0F172A" stroke="#FFFFFF" strokeWidth="1.5" />
-                        <text
-                          x="54"
-                          y="62"
-                          fill="#0F172A"
-                          fontSize="9"
-                          fontWeight="800"
-                          fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
-                        >
-                          (0,0)
-                        </text>
-                        <text
-                          x="78"
-                          y="44"
-                          fill="#0F172A"
-                          fontSize="10"
-                          fontWeight="800"
-                          fontFamily="ui-sans-serif, system-ui, sans-serif"
-                        >
-                          +X
-                        </text>
-                        <text
-                          x="52"
-                          y="16"
-                          fill="#0F172A"
-                          fontSize="10"
-                          fontWeight="800"
-                          fontFamily="ui-sans-serif, system-ui, sans-serif"
-                        >
-                          +Y
-                        </text>
-                      </svg>
-                    </div>
+                    <CenterAxisOverlay />
                   )}
 
                   {/* Balloon targets — same tolerance footprint; inflate in-zone; blast on achieve */}
-                  <style>{`
-                    @keyframes dirBalloonBurst {
-                      from { transform: translate(0, 0) scale(1); opacity: 1; }
-                      to { transform: translate(var(--p-dx), var(--p-dy)) scale(0); opacity: 0; }
-                    }
-                    @keyframes dirBalloonPopBody {
-                      0% { transform: scale(2.7); opacity: 1; }
-                      45% { transform: scale(3.3); opacity: 0.85; }
-                      100% { transform: scale(0.2); opacity: 0; }
-                    }
-                    .dir-balloon-popping {
-                      animation: dirBalloonPopBody 0.45s ease-out forwards !important;
-                    }
-                    @keyframes dirRewardPop {
-                      0% { transform: translate(-50%, -40%) scale(0.35); opacity: 0; }
-                      18% { transform: translate(-50%, -85%) scale(1.18); opacity: 1; }
-                      35% { transform: translate(-50%, -105%) scale(1); opacity: 1; }
-                      100% { transform: translate(-50%, -175%) scale(0.92); opacity: 0; }
-                    }
-                    .dir-reward-popup {
-                      animation: dirRewardPop 1.7s cubic-bezier(0.22, 1, 0.36, 1) forwards;
-                      pointer-events: none;
-                    }
-                  `}</style>
+                  {BALLOON_KEYFRAMES_STYLE}
                   {targets.map((t, idx) => {
                     const coords = mapCopToBoard(t.x, t.y);
                     const isCenterGate = phase === "CENTER_HOLD" && t.name === "RETURN TO CENTER";
@@ -4100,7 +4318,7 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
                           isInside={isCurrent && isWithinTargetZone}
                           isCompleted={isCompleted && !isPopping}
                           isPopping={isPopping}
-                          particles={isPopping ? balloonBurstParticles : []}
+                          particles={isPopping ? balloonBurstParticles : EMPTY_BURST_PARTICLES}
                         />
 
                         {/* Target number on head near zone border */}
@@ -4252,20 +4470,12 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
                     </div>
                   ) : null}
 
-                  {/* REAL-TIME MOVING COP BALL */}
-                  {(isRealConnected || isSimulationMode) && liveCopX !== null && liveCopY !== null ? (
+                  {/* REAL-TIME MOVING COP BALL (60 FPS RAF-driven, zero CSS position transition lag) */}
+                  {hasValidVisualCop ? (
                     <div
                       ref={copBallRef}
-                      style={{
-                        position: "absolute",
-                        left: `${visualBallPosRef.current.xPercent}%`,
-                        top: `${visualBallPosRef.current.yPercent}%`,
-                        transform: "translate(-50%, -50%)",
-                        pointerEvents: "none",
-                        zIndex: 6,
-                        transition: "left 80ms cubic-bezier(0.2, 0.8, 0.4, 1), top 80ms cubic-bezier(0.2, 0.8, 0.4, 1), box-shadow 0.15s ease",
-                        willChange: "left, top",
-                      }}
+                      data-testid="live-cop-ball"
+                      style={COP_BALL_WRAPPER_STYLE}
                     >
                       {/* Glowing Real-Time COP Ball */}
                       <div
@@ -5061,14 +5271,28 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
         </>
       ) : (
         /* =====================================================================
-            FINAL SESSION SUMMARY VIEW (SCIENTIFIC 5-TARGET ASSESSMENT)
+            FINAL SESSION SUMMARY VIEW (SCROLLABLE FULL-SCREEN ASSESSMENT)
            ===================================================================== */
+        <div
+          ref={resultScrollContainerRef}
+          data-testid="directional-result-scroll-container"
+          style={{
+            flex: 1,
+            minHeight: 0,
+            width: "100%",
+            overflowY: "auto",
+            overflowX: "hidden",
+            WebkitOverflowScrolling: "touch",
+          }}
+        >
         <div
           style={{
             display: "flex",
             flexDirection: "column",
             gap: "20px",
             width: "100%",
+            padding: "20px 32px 72px 32px",
+            boxSizing: "border-box",
           }}
         >
           {/* SIMULATION MODE NOTIFICATION BANNER (Requirement 6 & 7) */}
@@ -7502,6 +7726,7 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
               </div>
             </div>
           )}
+        </div>
         </div>
       )}
     </div>
