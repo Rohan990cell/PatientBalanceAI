@@ -10,6 +10,8 @@ import { Pose2DAngleSessionReport, TransitAngleBoxPlot } from "../utils/pose2dAn
 import { PdfReportGenerator } from "./pdfReportGenerator";
 import { Pose2DAngleReportService } from "./pose2dAngleReportService";
 import { generateLandscapeVisualReport } from "./directionalVisualReport";
+import { generateAndSaveRoadMasterPdfReport } from "./roadMasterPdfReport";
+import { RoadMasterSessionSummary } from "../utils/roadMasterResults";
 
 export interface GeneratePdfResult {
   filename: string;
@@ -277,5 +279,19 @@ export class PdfReportService {
       filePath,
       success: true,
     };
+  }
+
+  /**
+   * Generates, saves to disk via Tauri (or browser download fallback),
+   * and returns the resulting Road Master session report details.
+   */
+  public static async generateAndSaveRoadMasterReport(
+    summary: RoadMasterSessionSummary,
+    patient?: PatientProfile
+  ): Promise<GeneratePdfResult> {
+    if (!summary || !summary.sessionId) {
+      throw new Error("Invalid Road Master session summary provided for PDF generation.");
+    }
+    return generateAndSaveRoadMasterPdfReport(summary, patient);
   }
 }

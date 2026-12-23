@@ -65,11 +65,22 @@ export const AppShell: React.FC<AppShellProps> = ({
         )}
 
         <main
-          style={{
-            flex: 1,
-            overflowY: "auto",
-            padding: hideSidebar ? "0" : "24px 28px",
-          }}
+          style={
+            hideSidebar
+              ? {
+                  flex: 1,
+                  minHeight: 0,
+                  overflow: "hidden",
+                  padding: 0,
+                  display: "flex",
+                  flexDirection: "column",
+                }
+              : {
+                  flex: 1,
+                  overflowY: "auto",
+                  padding: "24px 28px",
+                }
+          }
         >
           {children}
         </main>

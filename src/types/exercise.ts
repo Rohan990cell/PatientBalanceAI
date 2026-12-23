@@ -12,7 +12,9 @@ export type ExerciseId =
   | "posture-alignment"
   | "directional-weight-shift"
   | "multimodal-leg-raise-balance"
-  | "target-achieving-game";
+  | "target-achieving-game"
+  | "fruit-catcher"
+  | "road-master";
 
 export type ExerciseDifficulty = "Easy" | "Medium" | "Challenging";
 

@@ -15,7 +15,6 @@ import {
   Activity,
   Scale,
   Cpu,
-  Gamepad2,
 } from "lucide-react";
 import { RehabilitationScene } from "../components/avatar/RehabilitationScene";
 import { AvatarController } from "../components/avatar/AvatarController";
@@ -30,7 +29,9 @@ import { PostureBalanceMultimodalExercise } from "../components/exercise/Posture
 import { PostureAlignmentExercise } from "../components/exercise/PostureAlignmentExercise";
 import { DirectionalWeightShiftExercise } from "../components/exercise/DirectionalWeightShiftExercise";
 import { MultimodalLegRaiseExercise } from "../components/exercise/MultimodalLegRaiseExercise";
-import { TargetAchievingGameExercise } from "../components/exercise/TargetAchievingGameExercise";
+import { FruitCatcherExercise, FruitBasketIcon } from "../components/exercise/FruitCatcherExercise";
+import { RoadMasterExercise, RoadMasterIcon } from "../components/exercise/RoadMasterExercise";
+import { isFullScreenGameExercise } from "../utils/fullScreenGameMode";
 
 interface ExercisesPageProps {
   patient?: PatientProfile;
@@ -64,6 +65,23 @@ export const ExercisesPage: React.FC<ExercisesPageProps> = ({
     isSimulated,
     setIsSimulated,
   } = useBalanceBoard();
+
+  const activeExerciseId = engineState.currentExercise?.id ?? null;
+  const isFullScreenGame = isFullScreenGameExercise(activeExerciseId);
+
+  React.useEffect(() => {
+    if (isFullScreenGame) {
+      onResultFullScreenChange?.(true);
+    } else if (activeExerciseId === null) {
+      onResultFullScreenChange?.(false);
+    }
+  }, [activeExerciseId, isFullScreenGame, onResultFullScreenChange]);
+
+  React.useEffect(() => {
+    return () => {
+      onResultFullScreenChange?.(false);
+    };
+  }, [onResultFullScreenChange]);
 
   // Helper status labels
   const getCameraStatusLabel = () => {
@@ -203,11 +221,36 @@ export const ExercisesPage: React.FC<ExercisesPageProps> = ({
   }
 
   // ==========================================
-  // PHASE F: TARGET ACHIEVING GAME (WII BOARD ONLY GAMIFIED REHABILITATION)
+  // FRUIT CATCHER GAME (WII BOARD ONLY GAMIFIED REHABILITATION)
   // ==========================================
-  if (engineState.currentExercise?.id === "target-achieving-game") {
+  if (engineState.currentExercise?.id === "fruit-catcher") {
     return (
-      <TargetAchievingGameExercise
+      <FruitCatcherExercise
+        patient={patient}
+        onExit={() => {
+          onResultFullScreenChange?.(false);
+          returnToLibrary();
+        }}
+        onResultFullScreenChange={onResultFullScreenChange}
+        onNavigateToDashboard={() => {
+          onResultFullScreenChange?.(false);
+          returnToLibrary();
+          if (onNavigateToDashboard) {
+            onNavigateToDashboard();
+          } else if (onBack) {
+            onBack();
+          }
+        }}
+      />
+    );
+  }
+
+  // ==========================================
+  // ROAD MASTER — BALANCE DRIVING CHALLENGE (WII BOARD ONLY GAMIFIED REHABILITATION)
+  // ==========================================
+  if (engineState.currentExercise?.id === "road-master") {
+    return (
+      <RoadMasterExercise
         patient={patient}
         onExit={() => {
           onResultFullScreenChange?.(false);
@@ -795,13 +838,13 @@ export const ExercisesPage: React.FC<ExercisesPageProps> = ({
             </button>
           </div>
 
-          {/* Exercise 5: Target Achieving Game */}
+          {/* Exercise 5: Fruit Catcher */}
           <div
             className="medical-card"
             style={{
               padding: "14px 20px",
-              background: "linear-gradient(135deg, #FFFFFF 0%, #F5F3FF 100%)",
-              border: "1px solid #DDD6FE",
+              background: "linear-gradient(135deg, #FFFFFF 0%, #FFF7ED 55%, #ECFDF5 100%)",
+              border: "1px solid #FED7AA",
               borderRadius: "14px",
               display: "flex",
               alignItems: "center",
@@ -818,16 +861,16 @@ export const ExercisesPage: React.FC<ExercisesPageProps> = ({
                   width: "40px",
                   height: "40px",
                   borderRadius: "10px",
-                  background: "linear-gradient(135deg, #8B5CF6 0%, #6D28D9 100%)",
-                  color: "#FFFFFF",
+                  background: "linear-gradient(135deg, #FFEDD5 0%, #DCFCE7 100%)",
+                  border: "1.5px solid #FDBA74",
                   display: "flex",
                   alignItems: "center",
                   justifyContent: "center",
                   flexShrink: 0,
-                  boxShadow: "0 4px 10px -2px rgba(109, 40, 217, 0.35)",
+                  boxShadow: "0 4px 10px -2px rgba(234, 88, 12, 0.2)",
                 }}
               >
-                <Gamepad2 size={20} />
+                <FruitBasketIcon size={24} />
               </div>
               <div style={{ flex: "1 1 auto", minWidth: 0 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap", marginBottom: "3px" }}>
@@ -837,8 +880,8 @@ export const ExercisesPage: React.FC<ExercisesPageProps> = ({
                       fontWeight: 700,
                       textTransform: "uppercase",
                       letterSpacing: "0.04em",
-                      color: "#6D28D9",
-                      background: "rgba(139, 92, 246, 0.12)",
+                      color: "#C2410C",
+                      background: "rgba(249, 115, 22, 0.12)",
                       padding: "2px 7px",
                       borderRadius: "5px",
                     }}
@@ -856,20 +899,20 @@ export const ExercisesPage: React.FC<ExercisesPageProps> = ({
                       border: "1px solid #A7F3D0",
                     }}
                   >
-                    Camera Not Required
+                    Wii Board Required
                   </span>
                 </div>
                 <h3 style={{ fontSize: "1.0625rem", fontWeight: 700, color: "var(--text-main)", margin: "0 0 2px 0", letterSpacing: "-0.01em" }}>
-                  Target Achieving Game
+                  Fruit Catcher
                 </h3>
                 <p style={{ fontSize: "0.8125rem", color: "var(--text-secondary)", margin: 0, lineHeight: 1.4 }}>
-                  Move your body weight using the Wii Balance Board to reach and burst four floating balloons using your Center of Pressure (COP).
+                  Catch falling fruits by shifting your body weight using the Wii Balance Board.
                 </p>
               </div>
             </div>
 
             <button
-              onClick={() => selectExercise("target-achieving-game")}
+              onClick={() => selectExercise("fruit-catcher")}
               className="btn-primary"
               style={{
                 padding: "8px 18px",
@@ -882,11 +925,108 @@ export const ExercisesPage: React.FC<ExercisesPageProps> = ({
                 borderRadius: "8px",
                 flexShrink: 0,
                 whiteSpace: "nowrap",
-                background: "linear-gradient(135deg, #7C3AED 0%, #6D28D9 100%)",
+                background: "linear-gradient(135deg, #EA580C 0%, #16A34A 100%)",
+                boxShadow: "0 4px 10px -2px rgba(234, 88, 12, 0.3)",
               }}
             >
               <Play size={14} fill="#FFFFFF" />
-              <span>Launch Target Achieving Game</span>
+              <span>Launch Fruit Catcher</span>
+            </button>
+          </div>
+
+          {/* Exercise 6: Road Master — Balance Driving Challenge */}
+          <div
+            className="medical-card"
+            style={{
+              padding: "14px 20px",
+              background: "linear-gradient(135deg, #FFFFFF 0%, #EFF6FF 55%, #ECFDF5 100%)",
+              border: "1px solid #BFDBFE",
+              borderRadius: "14px",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: "16px",
+              flexWrap: "wrap",
+              boxShadow: "0 1px 3px rgba(15, 23, 42, 0.04)",
+              transition: "all 0.2s ease",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: "14px", flex: "1 1 540px", minWidth: 0 }}>
+              <div
+                style={{
+                  width: "40px",
+                  height: "40px",
+                  borderRadius: "10px",
+                  background: "linear-gradient(135deg, #1E293B 0%, #1D4ED8 55%, #059669 100%)",
+                  border: "1.5px solid #93C5FD",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  flexShrink: 0,
+                  boxShadow: "0 4px 10px -2px rgba(29, 78, 216, 0.25)",
+                }}
+              >
+                <RoadMasterIcon size={24} />
+              </div>
+              <div style={{ flex: "1 1 auto", minWidth: 0 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap", marginBottom: "3px" }}>
+                  <span
+                    style={{
+                      fontSize: "0.6875rem",
+                      fontWeight: 700,
+                      textTransform: "uppercase",
+                      letterSpacing: "0.04em",
+                      color: "#1D4ED8",
+                      background: "rgba(37, 99, 235, 0.12)",
+                      padding: "2px 7px",
+                      borderRadius: "5px",
+                    }}
+                  >
+                    GAMIFIED BIOFEEDBACK • BOARD ONLY
+                  </span>
+                  <span
+                    style={{
+                      fontSize: "0.6875rem",
+                      fontWeight: 700,
+                      color: "#059669",
+                      background: "#ECFDF5",
+                      padding: "2px 7px",
+                      borderRadius: "5px",
+                      border: "1px solid #A7F3D0",
+                    }}
+                  >
+                    Wii Board Required
+                  </span>
+                </div>
+                <h3 style={{ fontSize: "1.0625rem", fontWeight: 700, color: "var(--text-main)", margin: "0 0 2px 0", letterSpacing: "-0.01em" }}>
+                  Road Master — Balance Driving Challenge
+                </h3>
+                <p style={{ fontSize: "0.8125rem", color: "var(--text-secondary)", margin: 0, lineHeight: 1.4 }}>
+                  Drive through a three-lane highway by shifting your body weight in four directions.
+                </p>
+              </div>
+            </div>
+
+            <button
+              onClick={() => selectExercise("road-master")}
+              className="btn-primary"
+              style={{
+                padding: "8px 18px",
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "8px",
+                fontSize: "0.8125rem",
+                fontWeight: 700,
+                cursor: "pointer",
+                borderRadius: "8px",
+                flexShrink: 0,
+                whiteSpace: "nowrap",
+                background: "linear-gradient(135deg, #1D4ED8 0%, #059669 100%)",
+                boxShadow: "0 4px 10px -2px rgba(29, 78, 216, 0.3)",
+              }}
+            >
+              <Play size={14} fill="#FFFFFF" />
+              <span>Launch Road Master</span>
             </button>
           </div>
         </div>

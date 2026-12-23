@@ -15,6 +15,7 @@ import { PatientProfile } from "./types/patient";
 import { HardwareProvider, useBalanceBoard } from "./context/HardwareContext";
 import { VisionProvider, useVision } from "./context/VisionContext";
 import { ExerciseProvider } from "./context/ExerciseContext";
+import { shouldHideAppShellSidebar } from "./utils/fullScreenGameMode";
 
 const AppContent: React.FC = () => {
   const [currentTab, setCurrentTab] = useState<NavigationTab>("home");
@@ -137,7 +138,7 @@ const AppContent: React.FC = () => {
     }
   };
 
-  const shouldHideSidebar = isResultFullScreen && currentTab === "exercises";
+  const shouldHideSidebar = shouldHideAppShellSidebar(currentTab, isResultFullScreen);
 
   return (
     <AppShell
