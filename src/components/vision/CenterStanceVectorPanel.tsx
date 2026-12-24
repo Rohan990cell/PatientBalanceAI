@@ -140,7 +140,7 @@ function angleArcPath(
  * - Person-cropped camera still (background sides removed via pose bbox)
  * - MediaPipe skeleton overlay; selected joint bones become dotted
  */
-export const CenterStanceVectorPanel: React.FC<CenterStanceVectorPanelProps> = ({
+export const CenterStanceVectorPanel: React.FC<CenterStanceVectorPanelProps> = React.memo(({
   snapshot,
 }) => {
   const [open, setOpen] = useState(false);
@@ -711,7 +711,7 @@ export const CenterStanceVectorPanel: React.FC<CenterStanceVectorPanelProps> = (
         )}
     </>
   );
-};
+});
 
 const toolBtnStyle: React.CSSProperties = {
   display: "inline-flex",

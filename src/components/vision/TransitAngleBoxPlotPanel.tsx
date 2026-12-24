@@ -9,7 +9,7 @@ interface TransitAngleBoxPlotPanelProps {
  * Per-transit joint-angle box plots.
  * X = trunk first, then L/R joint pairs (tight) with gaps between groups.
  */
-export const TransitAngleBoxPlotPanel: React.FC<TransitAngleBoxPlotPanelProps> = ({
+export const TransitAngleBoxPlotPanel: React.FC<TransitAngleBoxPlotPanelProps> = React.memo(({
   plots,
 }) => {
   const [selectedKey, setSelectedKey] = useState<string>("all");
@@ -88,7 +88,7 @@ export const TransitAngleBoxPlotPanel: React.FC<TransitAngleBoxPlotPanelProps> =
       ))}
     </div>
   );
-};
+});
 
 const FilterChip: React.FC<{
   active: boolean;
@@ -116,7 +116,7 @@ const FilterChip: React.FC<{
 const TransitBoxChart: React.FC<{
   plot: TransitAngleBoxPlot;
   showXAxisLabels?: boolean;
-}> = ({ plot, showXAxisLabels = true }) => {
+}> = React.memo(({ plot, showXAxisLabels = true }) => {
   const W = 920;
   const H = 300;
   const pad = { top: 28, right: 16, bottom: showXAxisLabels ? 78 : 18, left: 72 };
@@ -413,4 +413,4 @@ const TransitBoxChart: React.FC<{
       </svg>
     </div>
   );
-};
+});

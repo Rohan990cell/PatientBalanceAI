@@ -22,7 +22,7 @@ interface AngleSpeedometerProps {
  * Semicircle speedometer — needle and color fill share the same upper arc
  * (LEFT → TOP → RIGHT). Color always grows from 0 toward the needle.
  */
-export const AngleSpeedometer: React.FC<AngleSpeedometerProps> = ({
+export const AngleSpeedometer: React.FC<AngleSpeedometerProps> = React.memo(({
   label,
   side,
   valueDeg,
@@ -236,7 +236,7 @@ export const AngleSpeedometer: React.FC<AngleSpeedometerProps> = ({
       )}
     </div>
   );
-};
+});
 
 export interface AngleSummaryNeedles {
   minDeg: number | null;
@@ -265,7 +265,7 @@ const NEEDLE_COLORS = {
 /**
  * Session summary speedometer with three sticks: min / median / max.
  */
-export const SummaryAngleSpeedometer: React.FC<SummaryAngleSpeedometerProps> = ({
+export const SummaryAngleSpeedometer: React.FC<SummaryAngleSpeedometerProps> = React.memo(({
   label,
   side,
   summary,
@@ -477,7 +477,7 @@ export const SummaryAngleSpeedometer: React.FC<SummaryAngleSpeedometerProps> = (
       )}
     </div>
   );
-};
+});
 
 /**
  * Point on upper-arc gauge: 180°=left, 90°=top, 0°=right

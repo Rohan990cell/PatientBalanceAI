@@ -1,5 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo, useLayoutEffect } from "react";
-import { createPortal } from "react-dom";
+import React, { useState, useEffect, useRef, useMemo, useCallback, useLayoutEffect } from "react";
 import {
   ArrowLeft,
   Play,
@@ -30,14 +29,15 @@ import {
   Camera,
   CameraOff,
   Gauge,
-  Info,
 } from "lucide-react";
 import { useBalanceBoard } from "../../context/HardwareContext";
 import { useVision } from "../../context/VisionContext";
 import { LiveJointAnglePanel } from "../vision/LiveJointAnglePanel";
 import { Pose2DAngleSyncReport } from "../vision/Pose2DAngleSyncReport";
 import { TransitAngleBoxPlotPanel } from "../vision/TransitAngleBoxPlotPanel";
-import { HoldWindowMovementGraph } from "./HoldWindowMovementGraph";
+import { DirectionalHoldWindowCard } from "./DirectionalHoldWindowCard";
+import { MetricInfoButton } from "./directionalMetricInfo";
+import { buildDirectionalArrowPathD } from "../../utils/directionalResultPerf";
 // CenterStanceVectorPanel is rendered inside Pose2DAngleSyncReport
 import {
   calculatePose2DAngles,
@@ -72,8 +72,6 @@ import {
   formatWeightTelemetry,
   formatCopTelemetry,
   formatSessionTime,
-  calculateDirectionalExerciseResult,
-  DirectionalExerciseResult,
   DirectionalWeightShiftSessionSummary,
   DirectionalTargetTracker,
   calculateDirectionalSessionSummary,
@@ -262,198 +260,135 @@ const CenterAxisOverlay = React.memo(() => (
   </div>
 ));
 
+export interface DirectionalCompletedSnapshot {
+  sessionSummary: DirectionalWeightShiftSessionSummary;
+  targets: DirectionalTarget[];
+  angleSyncReport: Pose2DAngleSessionReport | null;
+  transitAngleBoxPlots: TransitAngleBoxPlot[] | null;
+  centerStanceSnapshot: CenterStanceSnapshot | null;
+  isRealConnected: boolean;
+  isSimulationMode: boolean;
+  boardStatusLabel: string;
+}
+
+// Distinct RGB per target step (1–6 + Target 0 center)
+const PATH_STEP_COLORS = [
+  "#E11D48", // 1 rose
+  "#EA580C", // 2 orange
+  "#2563EB", // 3 blue
+  "#7C3AED", // 4 violet
+  "#059669", // 5 emerald
+  "#DB2777", // 6 pink
+  "#0891B2", // 0 center cyan
+] as const;
+
+const pathColorForStep = (step: number): string =>
+  step === 0
+    ? PATH_STEP_COLORS[6]
+    : PATH_STEP_COLORS[(Math.max(1, step) - 1) % 6];
+
+/** Split COP trail into travel (solid) vs inside-target (dotted). */
+function buildInsideOutsideSegments(
+  samples: Array<{ copX: number; copY: number; isInside?: boolean }>,
+  targetX: number,
+  targetY: number,
+  toleranceMm: number
+): Array<{ isInside: boolean; points: Array<{ xPercent: number; yPercent: number }> }> {
+  const tolMm = Math.max(1, toleranceMm || 40);
+  const segments: Array<{
+    isInside: boolean;
+    points: Array<{ xPercent: number; yPercent: number }>;
+  }> = [];
+  for (const s of samples) {
+    if (typeof s.copX !== "number" || typeof s.copY !== "number") continue;
+    if (!Number.isFinite(s.copX) || !Number.isFinite(s.copY)) continue;
+    const pt = mapCopToBoard(s.copX, s.copY);
+    const distMm =
+      calculateCopDistanceToTargetMm(s.copX, s.copY, targetX, targetY) ??
+      Number.POSITIVE_INFINITY;
+    const isInside = distMm <= tolMm;
+    const last = segments[segments.length - 1];
+    if (!last || last.isInside !== isInside) {
+      const bridged = last?.points.length ? [last.points[last.points.length - 1], pt] : [pt];
+      segments.push({ isInside, points: bridged });
+    } else {
+      last.points.push(pt);
+    }
+  }
+  return segments.filter((seg) => seg.points.length >= 2);
+}
+
+/** Transit time (s): leave previous target after completing it → hit this target boundary. */
+function computeApproachTransitSeconds(
+  curr: {
+    samples: Array<{ timestamp: number; isInside: boolean }>;
+    completionTimeSeconds?: number | null;
+  },
+  prev: {
+    samples: Array<{ timestamp: number; isInside: boolean }>;
+    completionTimeSeconds?: number | null;
+  } | null
+): number | null {
+  if (!curr.samples.length) return null;
+  const hit = curr.samples.find((s) => s.isInside);
+  if (!hit) return null;
+
+  let leaveTs = curr.samples[0].timestamp;
+  if (prev && prev.samples.length > 0) {
+    const prevStart = prev.samples[0].timestamp;
+    const completeTs =
+      typeof prev.completionTimeSeconds === "number" && Number.isFinite(prev.completionTimeSeconds)
+        ? prevStart + prev.completionTimeSeconds * 1000
+        : prev.samples[prev.samples.length - 1].timestamp;
+
+    let foundLeave: number | null = null;
+    for (const s of prev.samples) {
+      if (s.timestamp + 1 >= completeTs && !s.isInside) {
+        foundLeave = s.timestamp;
+        break;
+      }
+    }
+    leaveTs = foundLeave ?? curr.samples[0].timestamp;
+    if (leaveTs > hit.timestamp) leaveTs = curr.samples[0].timestamp;
+  }
+
+  return parseFloat(Math.max(0, (hit.timestamp - leaveTs) / 1000).toFixed(2));
+}
+
+function midpointOfPoints(
+  points: Array<{ xPercent: number; yPercent: number }>
+): { xPercent: number; yPercent: number } | null {
+  if (points.length < 2) return points[0] ?? null;
+  let total = 0;
+  const lens: number[] = [0];
+  for (let i = 1; i < points.length; i++) {
+    total += Math.hypot(
+      points[i].xPercent - points[i - 1].xPercent,
+      points[i].yPercent - points[i - 1].yPercent
+    );
+    lens.push(total);
+  }
+  if (total < 1e-6) return points[Math.floor(points.length / 2)];
+  const half = total / 2;
+  for (let i = 1; i < points.length; i++) {
+    if (lens[i] >= half) {
+      const seg = lens[i] - lens[i - 1] || 1;
+      const u = (half - lens[i - 1]) / seg;
+      return {
+        xPercent: points[i - 1].xPercent + (points[i].xPercent - points[i - 1].xPercent) * u,
+        yPercent: points[i - 1].yPercent + (points[i].yPercent - points[i - 1].yPercent) * u,
+      };
+    }
+  }
+  return points[points.length - 1];
+}
+
 interface DirectionalWeightShiftExerciseProps {
   patient?: PatientProfile;
   onExit?: () => void;
   onResultFullScreenChange?: (isFullScreen: boolean) => void;
   onNavigateToDashboard?: () => void;
 }
-
-/** Compact (i) control — tooltip portaled to body so table overflow/sticky header cannot clip it */
-const MetricInfoButton: React.FC<{
-  what: string;
-  meaning: string;
-  how: string;
-  align?: "left" | "right";
-}> = ({ what, meaning, how, align = "left" }) => {
-  const [open, setOpen] = useState(false);
-  const btnRef = useRef<HTMLButtonElement | null>(null);
-  const tipRef = useRef<HTMLDivElement | null>(null);
-  const [coords, setCoords] = useState<{ top: number; left: number } | null>(null);
-
-  useLayoutEffect(() => {
-    if (!open || !btnRef.current) {
-      setCoords(null);
-      return;
-    }
-    const place = () => {
-      const rect = btnRef.current!.getBoundingClientRect();
-      const tipW = 280;
-      const gap = 6;
-      let left = align === "right" ? rect.right - tipW : rect.left;
-      left = Math.max(8, Math.min(left, window.innerWidth - tipW - 8));
-      let top = rect.bottom + gap;
-      // If near bottom of viewport, flip above the button
-      const estimatedH = 140;
-      if (top + estimatedH > window.innerHeight - 8) {
-        top = Math.max(8, rect.top - estimatedH - gap);
-      }
-      setCoords({ top, left });
-    };
-    place();
-    window.addEventListener("scroll", place, true);
-    window.addEventListener("resize", place);
-    return () => {
-      window.removeEventListener("scroll", place, true);
-      window.removeEventListener("resize", place);
-    };
-  }, [open, align]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      const t = e.target as Node;
-      if (btnRef.current?.contains(t) || tipRef.current?.contains(t)) return;
-      setOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
-    };
-    document.addEventListener("mousedown", onDown);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [open]);
-
-  return (
-    <span style={{ display: "inline-flex", verticalAlign: "middle", marginLeft: 4 }}>
-      <button
-        ref={btnRef}
-        type="button"
-        aria-label="Metric info"
-        aria-expanded={open}
-        onClick={(e) => {
-          e.stopPropagation();
-          setOpen((v) => !v);
-        }}
-        style={{
-          width: 16,
-          height: 16,
-          borderRadius: "50%",
-          border: "1px solid #94A3B8",
-          background: open ? "#0F766E" : "#FFFFFF",
-          color: open ? "#FFFFFF" : "#64748B",
-          display: "inline-flex",
-          alignItems: "center",
-          justifyContent: "center",
-          padding: 0,
-          cursor: "pointer",
-          lineHeight: 1,
-          position: "relative",
-          zIndex: 2,
-        }}
-      >
-        <Info size={10} strokeWidth={2.5} />
-      </button>
-      {open &&
-        coords &&
-        createPortal(
-          <div
-            ref={tipRef}
-            role="tooltip"
-            style={{
-              position: "fixed",
-              top: coords.top,
-              left: coords.left,
-              zIndex: 99999,
-              width: 280,
-              padding: "10px 12px",
-              borderRadius: 8,
-              background: "#0F172A",
-              color: "#E2E8F0",
-              fontSize: "0.6875rem",
-              fontWeight: 500,
-              lineHeight: 1.45,
-              boxShadow: "0 12px 32px rgba(15, 23, 42, 0.45)",
-              textAlign: "left",
-              textTransform: "none",
-              letterSpacing: "normal",
-              pointerEvents: "auto",
-            }}
-          >
-            <div style={{ marginBottom: 6 }}>
-              <span style={{ color: "#5EEAD4", fontWeight: 800 }}>What: </span>
-              {what}
-            </div>
-            <div style={{ marginBottom: 6 }}>
-              <span style={{ color: "#5EEAD4", fontWeight: 800 }}>Number means: </span>
-              {meaning}
-            </div>
-            <div>
-              <span style={{ color: "#5EEAD4", fontWeight: 800 }}>How calculated: </span>
-              {how}
-            </div>
-          </div>,
-          document.body
-        )}
-    </span>
-  );
-};
-
-const HOLD_FRAME_COLUMN_INFO = {
-  frame: {
-    what: "Sample index inside this target’s successful hold window.",
-    meaning: "1 = first frame after you hit the border; increases each sync tick until hold completes.",
-    how: "Frame 1 is the first border hit. Counting continues through leave/re-enter until the required continuous hold finishes. Approach travel before first hit is excluded.",
-  },
-  target: {
-    what: "Fixed target center coordinates (x₁, y₁) for this step.",
-    meaning: "Where the patient is asked to keep their weight. (0,0) is board center; +X right, +Y forward.",
-    how: "Taken from the prescribed target in normalized COP space [−1, +1]. Same for every frame of that target.",
-  },
-  cop: {
-    what: "Measured Center of Pressure (xₜ, yₜ) at this sync frame.",
-    meaning: "Where the patient’s weight actually was on the board at that instant.",
-    how: "From Wii Balance Board load cells (relative COP), soft-synced with the camera tick. Stored from first border hit until hold complete (inside and outside).",
-  },
-  errorMm: {
-    what: "Euclidean distance error between target and COP in millimetres.",
-    meaning: "How far off-center the patient was from the target at that frame. Lower is better.",
-    how: "e_mm = √((x₁_mm − xₜ_mm)² + (y₁_mm − yₜ_mm)²), converting normalized COP with board half-widths (223 mm X, 119 mm Y).",
-  },
-  errorNorm: {
-    what: "Same distance error in normalized COP units [−1, +1] board space.",
-    meaning: "Unitless miss distance; useful to compare without mm scaling. Lower is better.",
-    how: "e_norm = √((x₁ − xₜ)² + (y₁ − yₜ)²) using the same normalized coordinates as the targets.",
-  },
-  pose: {
-    what: "Whether the live camera had a MediaPipe body pose at this board tick.",
-    meaning: "yes = skeleton/pose was locked when the board sample was stored; no = camera had no pose that tick.",
-    how: "Read from the latest VisionEngine state at the same soft-sync timestamp as the board sample (hasPose && pose).",
-  },
-  boardRel: {
-    what: "Board sample time relative to the shared session clock T0.",
-    meaning: "Milliseconds after Target 1 start (when the 3s center hold ended). Used for board↔camera sync, not the movement graph X-axis.",
-    how: "board_rel_ms = boardTimestamp − syncEpochMs. T0 is stamped when center hold completes and Target 1 begins.",
-  },
-  visionRel: {
-    what: "Camera frame time relative to the shared session clock T0.",
-    meaning: "Milliseconds after Target 1 start for the pose frame paired with this board sample.",
-    how: "cam_rel_ms = visionFrameTimestamp − syncEpochMs. Same session T0 as the board column.",
-  },
-  holdRel: {
-    what: "Time since this target’s first stored coordinate (first border hit).",
-    meaning: "Same gate as coordinate storing. Graph t=0 here. Only exists for frames that were stored.",
-    how: "hold_rel_ms = sampleTime − firstBorderHitTime for this target. Starts at 0 on first stored point; stops when hold completes.",
-  },
-  skew: {
-    what: "Time skew between board sample time and camera frame time on the shared session clock.",
-    meaning: "How many ms apart the paired board + pose samples were. Near 0 = tight sync; large = one stream was stale.",
-    how: "Session T0 locks when the 3s center hold ends and Target 1 starts. skew_ms = |boardTimestamp − visionFrameTimestamp| (wall-clock ms).",
-  },
-} as const;
 
 const COORD_TABLE_COLUMN_INFO = {
   direction: {
@@ -545,11 +480,16 @@ type ExercisePhase =
   | "PAUSED"
   | "COMPLETED";
 
-export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExerciseProps> = ({
+interface DirectionalLiveSessionProps {
+  patient?: PatientProfile;
+  onExit: () => void;
+  onComplete: (snapshot: DirectionalCompletedSnapshot) => void;
+}
+
+const DirectionalLiveSession: React.FC<DirectionalLiveSessionProps> = ({
   patient,
   onExit,
-  onResultFullScreenChange,
-  onNavigateToDashboard,
+  onComplete,
 }) => {
   const { status: hardwareStatus, reading: hardwareReading } = useBalanceBoard();
   const boardTimestampRef = useRef<number | null>(null);
@@ -562,6 +502,7 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
     getLatestVisionState,
     isCameraActive,
     startCamera,
+    stopCamera,
     getMediaStream,
     setDisplayCanvas,
     isMirrored,
@@ -596,8 +537,6 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
   const syncEpochRef = useRef<number | null>(null);
   /** Board + camera are streaming; center hold may count (T0 not set yet) */
   const [sensorsReady, setSensorsReady] = useState(false);
-  const [angleSyncReport, setAngleSyncReport] = useState<Pose2DAngleSessionReport | null>(null);
-  const [transitAngleBoxPlots, setTransitAngleBoxPlots] = useState<TransitAngleBoxPlot[] | null>(null);
   /** Center-stance (T0) angles — all transit box plots use Δ = sample − T0 */
   const centerStanceAnglesRef = useRef<Pose2DAngles | null>(null);
   const [centerStanceSnapshot, setCenterStanceSnapshot] = useState<CenterStanceSnapshot | null>(null);
@@ -609,18 +548,13 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
   const rewardPopupTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   /** Silent board+camera session video → Downloads on finish */
   const exerciseRecordRegionRef = useRef<HTMLDivElement>(null);
-  // Full HD @ 20fps — live board canvas every frame (no laggy html2canvas of board)
-  const regionRecorderRef = useRef(new ExerciseRegionRecorder({ fps: 20, scale: 1 }));
+  // Compact 720p @ 15fps — live board canvas every frame without stalling UI or bloating MP4 size
+  const regionRecorderRef = useRef(new ExerciseRegionRecorder({ fps: 15, scale: 1 }));
   const recordBoardCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const recordBoardStateRef = useRef<LiveBoardRecordState | null>(null);
   const recordInstructionsCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const recordInstructionsStateRef = useRef<LiveInstructionsRecordState | null>(null);
   const sessionVideoSavingRef = useRef(false);
-  const [angleReportSavePath, setAngleReportSavePath] = useState<string | null>(null);
-  const [angleReportSaveError, setAngleReportSaveError] = useState<string | null>(null);
-  const [isSavingAngleReport, setIsSavingAngleReport] = useState(false);
-  /** Result-board path filters: step N = path from target N−1 → N (0 = start/center) */
-  const [visiblePathSteps, setVisiblePathSteps] = useState<Set<number>>(() => new Set());
   const getLatestVisionStateRef = useRef(getLatestVisionState);
   getLatestVisionStateRef.current = getLatestVisionState;
 
@@ -707,7 +641,6 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
   const recordingStartTimerRef = useRef<number | null>(null);
   const advanceTargetTimerRef = useRef<number | null>(null);
   const centerAdvanceTimerRef = useRef<number | null>(null);
-  const resultScrollContainerRef = useRef<HTMLDivElement | null>(null);
 
   const clearPendingTransitionTimers = () => {
     if (recordingStartTimerRef.current !== null) {
@@ -724,29 +657,19 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
     }
   };
 
-  // Final Result
-  const [finalResult, setFinalResult] = useState<DirectionalExerciseResult | null>(null);
-  void finalResult;
-
-  // Full-screen result screen trigger: hide sidebar ONLY on completed result screen
-  useEffect(() => {
-    if (phase === "COMPLETED") {
-      onResultFullScreenChange?.(true);
-    } else {
-      onResultFullScreenChange?.(false);
-    }
-  }, [phase, onResultFullScreenChange]);
-
-  // Clean-up on unmount ensures sidebar is always restored and all timers/recorders stop cleanly
+  // Clean-up on unmount ensures all timers/recorders/camera resources stop cleanly
   useEffect(() => {
     isMountedRef.current = true;
     const balloonAudio = balloonAudioRef.current;
     const regionRecorder = regionRecorderRef.current;
     return () => {
       isMountedRef.current = false;
-      onResultFullScreenChange?.(false);
       balloonAudio.dispose();
       clearPendingTransitionTimers();
+      if (timerRef.current) {
+        clearInterval(timerRef.current);
+        timerRef.current = null;
+      }
       if (rewardPopupTimerRef.current) {
         clearTimeout(rewardPopupTimerRef.current);
         rewardPopupTimerRef.current = null;
@@ -754,15 +677,13 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
       if (regionRecorder.isRecording) {
         void regionRecorder.stop({ save: true, filename: `PatientBalanceAI_Exercise_${Date.now()}` });
       }
+      setDisplayCanvas(null);
+      if (cameraStartedForSessionRef.current) {
+        cameraStartedForSessionRef.current = false;
+        stopCamera();
+      }
     };
-  }, [onResultFullScreenChange]);
-
-  // Ensure Result Screen always opens scrolled cleanly to top
-  useEffect(() => {
-    if (phase === "COMPLETED" && resultScrollContainerRef.current) {
-      resultScrollContainerRef.current.scrollTop = 0;
-    }
-  }, [phase]);
+  }, [setDisplayCanvas, stopCamera]);
 
   const persistSessionVideo = async (tag: string) => {
     if (!regionRecorderRef.current.isRecording || sessionVideoSavingRef.current) return;
@@ -792,20 +713,6 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
       if (!el) return;
       void regionRecorderRef.current.start(el);
     }, 400);
-  };
-
-  const handleBackToDashboard = () => {
-    onResultFullScreenChange?.(false);
-    if (onNavigateToDashboard) {
-      onNavigateToDashboard();
-    } else if (onExit) {
-      onExit();
-    }
-  };
-
-  const handleExitToLibrary = () => {
-    onResultFullScreenChange?.(false);
-    onExit?.();
   };
 
   // Active target (during CENTER_HOLD the gate target is shown instead)
@@ -1302,16 +1209,6 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
   const trackersRef = useRef<DirectionalTargetTracker[]>(targets.map((t) => new DirectionalTargetTracker(t)));
   const sessionStartTimeRef = useRef<number | null>(null);
 
-  // Additional Assessment & Modal State
-  const [sessionSummary, setSessionSummary] = useState<DirectionalWeightShiftSessionSummary | null>(null);
-  const [showDetailedModal, setShowDetailedModal] = useState(false);
-  const [isExportingPdf, setIsExportingPdf] = useState(false);
-  const [isSavingVisualReport, setIsSavingVisualReport] = useState(false);
-  const [pdfExportResult, setPdfExportResult] = useState<{ filename: string; filePath: string } | null>(null);
-  /** DOM node of the COP path board — captured as PNG for landscape Save Report */
-  const resultBoardRef = useRef<HTMLDivElement>(null);
-  const [pdfExportError, setPdfExportError] = useState<string | null>(null);
-
   // Live travel path — keep only a tiny recent tail (not a long history)
   const MAX_LIVE_TRAIL_POINTS = 8;
 
@@ -1323,22 +1220,6 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
     holdWindowOriginMsRef.current = null;
     regionRecorderRef.current.invalidateChrome();
   }, [currentTargetIndex, phase]);
-
-  // Distinct RGB per target step (1–6 + Target 0 center)
-  const PATH_STEP_COLORS = [
-    "#E11D48", // 1 rose
-    "#EA580C", // 2 orange
-    "#2563EB", // 3 blue
-    "#7C3AED", // 4 violet
-    "#059669", // 5 emerald
-    "#DB2777", // 6 pink
-    "#0891B2", // 0 center cyan
-  ] as const;
-
-  const pathColorForStep = (step: number): string =>
-    step === 0
-      ? PATH_STEP_COLORS[6]
-      : PATH_STEP_COLORS[(Math.max(1, step) - 1) % 6];
 
   // Keep live board-record snapshot fresh for smooth MP4 board (camera-rate)
   recordBoardStateRef.current = {
@@ -1517,213 +1398,6 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
       window.cancelAnimationFrame(rafId);
     };
   }, [isLiveAnimationPhase]);
-
-  /**
-   * Split COP trail into travel (solid) vs inside-target (dotted).
-   * Inside = true circle in mm (√(dx²+dy²) ≤ toleranceMm).
-   */
-  const buildInsideOutsideSegments = (
-    samples: Array<{ copX: number; copY: number; isInside?: boolean }>,
-    targetX: number,
-    targetY: number,
-    toleranceMm: number
-  ): Array<{ isInside: boolean; points: Array<{ xPercent: number; yPercent: number }> }> => {
-    const tolMm = Math.max(1, toleranceMm || 40);
-    const segments: Array<{
-      isInside: boolean;
-      points: Array<{ xPercent: number; yPercent: number }>;
-    }> = [];
-    for (const s of samples) {
-      if (typeof s.copX !== "number" || typeof s.copY !== "number") continue;
-      if (!Number.isFinite(s.copX) || !Number.isFinite(s.copY)) continue;
-      const pt = mapCopToBoard(s.copX, s.copY);
-      const distMm = calculateCopDistanceToTargetMm(s.copX, s.copY, targetX, targetY) ?? Number.POSITIVE_INFINITY;
-      const isInside = distMm <= tolMm;
-      const last = segments[segments.length - 1];
-      if (!last || last.isInside !== isInside) {
-        const bridged = last?.points.length ? [last.points[last.points.length - 1], pt] : [pt];
-        segments.push({ isInside, points: bridged });
-      } else {
-        last.points.push(pt);
-      }
-    }
-    return segments.filter((seg) => seg.points.length >= 2);
-  };
-
-
-  /** Small direction arrows along a polyline (viewBox % space). */
-  const samplePathArrows = (
-    points: Array<{ xPercent: number; yPercent: number }>,
-    spacing = 7
-  ): Array<{ x: number; y: number; angleDeg: number }> => {
-    if (points.length < 2) return [];
-    const arrows: Array<{ x: number; y: number; angleDeg: number }> = [];
-    let distSince = spacing * 0.45;
-    for (let i = 1; i < points.length; i++) {
-      const a = points[i - 1];
-      const b = points[i];
-      const dx = b.xPercent - a.xPercent;
-      const dy = b.yPercent - a.yPercent;
-      const segLen = Math.hypot(dx, dy);
-      if (segLen < 1e-6) continue;
-      let t = 0;
-      while (distSince + (segLen - t) >= spacing) {
-        const need = spacing - distSince;
-        t += need;
-        const u = t / segLen;
-        arrows.push({
-          x: a.xPercent + dx * u,
-          y: a.yPercent + dy * u,
-          angleDeg: (Math.atan2(dy, dx) * 180) / Math.PI,
-        });
-        distSince = 0;
-      }
-      distSince += segLen - t;
-    }
-    return arrows;
-  };
-
-  /**
-   * Transit time (s): leave previous target after completing it → hit this target boundary.
-   * Target 1: from when Target 1 starts (after center hold) → first border hit.
-   */
-  const computeApproachTransitSeconds = (
-    curr: { samples: Array<{ timestamp: number; isInside: boolean }>; completionTimeSeconds?: number | null },
-    prev: { samples: Array<{ timestamp: number; isInside: boolean }>; completionTimeSeconds?: number | null } | null
-  ): number | null => {
-    if (!curr.samples.length) return null;
-    const hit = curr.samples.find((s) => s.isInside);
-    if (!hit) return null;
-
-    let leaveTs = curr.samples[0].timestamp;
-    if (prev && prev.samples.length > 0) {
-      const prevStart = prev.samples[0].timestamp;
-      const completeTs =
-        typeof prev.completionTimeSeconds === "number" && Number.isFinite(prev.completionTimeSeconds)
-          ? prevStart + prev.completionTimeSeconds * 1000
-          : prev.samples[prev.samples.length - 1].timestamp;
-
-      let foundLeave: number | null = null;
-      for (const s of prev.samples) {
-        if (s.timestamp + 1 >= completeTs && !s.isInside) {
-          foundLeave = s.timestamp;
-          break;
-        }
-      }
-      // Still inside when previous target ended → travel clock starts as next target activates
-      leaveTs = foundLeave ?? curr.samples[0].timestamp;
-      if (leaveTs > hit.timestamp) leaveTs = curr.samples[0].timestamp;
-    }
-
-    return parseFloat(Math.max(0, (hit.timestamp - leaveTs) / 1000).toFixed(2));
-  };
-
-  const midpointOfPoints = (
-    points: Array<{ xPercent: number; yPercent: number }>
-  ): { xPercent: number; yPercent: number } | null => {
-    if (points.length < 2) return points[0] ?? null;
-    let total = 0;
-    const lens: number[] = [0];
-    for (let i = 1; i < points.length; i++) {
-      total += Math.hypot(
-        points[i].xPercent - points[i - 1].xPercent,
-        points[i].yPercent - points[i - 1].yPercent
-      );
-      lens.push(total);
-    }
-    if (total < 1e-6) return points[Math.floor(points.length / 2)];
-    const half = total / 2;
-    for (let i = 1; i < points.length; i++) {
-      if (lens[i] >= half) {
-        const seg = lens[i] - lens[i - 1] || 1;
-        const u = (half - lens[i - 1]) / seg;
-        return {
-          xPercent: points[i - 1].xPercent + (points[i].xPercent - points[i - 1].xPercent) * u,
-          yPercent: points[i - 1].yPercent + (points[i].yPercent - points[i - 1].yPercent) * u,
-        };
-      }
-    }
-    return points[points.length - 1];
-  };
-
-  const perTargetPaths = useMemo(() => {
-    if (!sessionSummary) return [];
-    return sessionSummary.targets.map((t, index) => {
-      const points = t.samples.map((s) => mapCopToBoard(s.copX, s.copY));
-      const pathSegments = buildInsideOutsideSegments(
-        t.samples,
-        t.targetX,
-        t.targetY,
-        t.toleranceMm ?? t.tolerance * WII_BOARD_DIMENSIONS.halfDistanceXMm
-      );
-      const prev = index > 0 ? sessionSummary.targets[index - 1] : null;
-      const transitSeconds = computeApproachTransitSeconds(t, prev);
-      // Arrows on travel (outside) path; denser on approach
-      const arrows = pathSegments.flatMap((seg) =>
-        samplePathArrows(seg.points, seg.isInside ? 10 : 6.5)
-      );
-      // Time label sits on the first approach (outside) segment before first hit
-      const approachSeg = pathSegments.find((seg) => !seg.isInside) ?? pathSegments[0];
-      const transitLabelPos = approachSeg ? midpointOfPoints(approachSeg.points) : null;
-
-      return {
-        name: t.name,
-        shortLabel: t.shortLabel,
-        stepNumber: t.stepNumber,
-        fromStep: prev ? prev.stepNumber : Math.max(0, t.stepNumber - 1),
-        color: pathColorForStep(t.stepNumber),
-        isCompleted: t.isCompleted,
-        isTargetReached: Boolean(t.isTargetReached),
-        timeInsideSeconds: t.timeInsideSeconds,
-        requiredHoldDurationSeconds: t.requiredHoldDurationSeconds,
-        actualSuccessfulHoldDurationSeconds: t.actualSuccessfulHoldDurationSeconds,
-        accuracyPercentage: t.accuracyPercentage,
-        sensorQuality: t.sensorQuality,
-        hasData: t.samples.length > 0,
-        points,
-        pathSegments,
-        arrows,
-        transitSeconds,
-        transitLabelPos,
-        targetBoardPos: mapCopToBoard(t.targetX, t.targetY),
-        tolerance: t.tolerance,
-        toleranceMm: t.toleranceMm ?? t.tolerance * WII_BOARD_DIMENSIONS.halfDistanceXMm,
-      };
-    });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionSummary]);
-
-  /** UI-only 1–10 path + miss rewards (not exported to PDF). */
-  const rewardSummary = useMemo(
-    () => (sessionSummary ? buildSessionRewardSummary(sessionSummary) : null),
-    [sessionSummary]
-  );
-
-  // When results load, show every path by default; keep prior picks if same steps
-  useEffect(() => {
-    if (perTargetPaths.length === 0) {
-      setVisiblePathSteps(new Set());
-      return;
-    }
-    setVisiblePathSteps((prev) => {
-      const steps = perTargetPaths.map((tp) => tp.stepNumber);
-      if (prev.size === 0) return new Set(steps);
-      const next = new Set<number>();
-      for (const s of steps) {
-        if (prev.has(s)) next.add(s);
-      }
-      return next.size > 0 ? next : new Set(steps);
-    });
-  }, [perTargetPaths]);
-
-  const togglePathStep = (step: number) => {
-    setVisiblePathSteps((prev) => {
-      const next = new Set(prev);
-      if (next.has(step)) next.delete(step);
-      else next.add(step);
-      return next;
-    });
-  };
 
   const handleDurationChange = (name: DirectionalTargetName, delta: number) => {
     setCustomDurations((prev) => {
@@ -2127,7 +1801,18 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
   // Finalizes session and computes comprehensive clinical summary
   const finishSession = (finalCompletedCount?: number) => {
     const finalCount = typeof finalCompletedCount === "number" ? finalCompletedCount : completedCount;
-    setPhase("COMPLETED");
+
+    // Stop live timers, transition timeouts, camera stream & background pose processing
+    clearPendingTransitionTimers();
+    if (timerRef.current) {
+      clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+    setDisplayCanvas(null);
+    if (cameraStartedForSessionRef.current) {
+      cameraStartedForSessionRef.current = false;
+      stopCamera();
+    }
 
     // Stop silent region recording and auto-save to Downloads
     void persistSessionVideo(`session_${Date.now()}`);
@@ -2167,25 +1852,9 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
       holdWindowErrorSeries: holdSeriesList,
       multimodalSyncEpochMs: syncEpochRef.current,
     };
+    void finalCount;
 
-    const result = calculateDirectionalExerciseResult({
-      completedTargets: finalCount,
-      totalTargets: targets.length,
-      elapsedMs: finalElapsedMs,
-      distanceSamples: distanceSamplesRef.current,
-      isConnected: isAuthenticRealHardware,
-      targetAssessments: finalizedAssessments,
-      patientId: isSimulationMode ? "SIM-TEST" : patient?.id,
-      patientName: isSimulationMode ? "Simulated Test Patient" : patient?.fullName,
-      startTime: sessionStartTimeRef.current || (Date.now() - finalElapsedMs),
-      endTime: Date.now(),
-      calibrationBaseline: calibrationBaseline || undefined,
-    });
-
-    setSessionSummary(summary);
-    setFinalResult(result);
     const angleReport = buildPose2DAngleSessionReport(angleSnapshotsRef.current);
-    setAngleSyncReport(angleReport);
     const transitPlots = buildTransitAngleBoxPlots(
       assessmentsWithHoldFrames.map((t) => ({
         stepNumber: t.stepNumber,
@@ -2199,29 +1868,22 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
       angleTimelineRef.current,
       centerStanceAnglesRef.current ?? centerStanceSnapshot?.angles ?? null
     );
-    setTransitAngleBoxPlots(transitPlots);
 
-    // Auto-save board-synced 2D angle report locally (JSON + CSV)
-    if (angleReport.snapshots.length > 0) {
-      void (async () => {
-        setIsSavingAngleReport(true);
-        setAngleReportSaveError(null);
-        try {
-          const saved = await Pose2DAngleReportService.saveLocally(angleReport, {
-            sessionId: summary.sessionId,
-            patientId: summary.patientId,
-            patientName: summary.patientName,
-            sessionDate: summary.sessionDate,
-            isRealHardware: summary.isRealHardware,
-          });
-          setAngleReportSavePath(saved.jsonPath);
-        } catch (err: unknown) {
-          setAngleReportSaveError(err instanceof Error ? err.message : String(err));
-        } finally {
-          setIsSavingAngleReport(false);
-        }
-      })();
-    }
+    // Transition immediately out of live hardware/vision tree into immutable completed view
+    onComplete({
+      sessionSummary: summary,
+      targets,
+      angleSyncReport: angleReport,
+      transitAngleBoxPlots: transitPlots,
+      centerStanceSnapshot,
+      isRealConnected,
+      isSimulationMode,
+      boardStatusLabel: isSimulationMode
+        ? "Simulation Mode"
+        : isRealConnected
+        ? "Wii Board: Connected"
+        : "Wii Board: Disconnected",
+    });
   };
 
   // START → 3s center hold → then randomized far targets
@@ -2249,12 +1911,8 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
     completedHoldWindowsRef.current = [];
     syncEpochRef.current = null;
     setSensorsReady(false);
-    setAngleSyncReport(null);
-    setTransitAngleBoxPlots(null);
     centerStanceAnglesRef.current = null;
     setCenterStanceSnapshot(null);
-    setAngleReportSavePath(null);
-    setAngleReportSaveError(null);
 
     const skippedBaseline: DirectionalCalibrationBaseline = {
       baselineX0: 0,
@@ -2601,7 +2259,6 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
       clearTimeout(rewardPopupTimerRef.current);
       rewardPopupTimerRef.current = null;
     }
-    onResultFullScreenChange?.(false);
     void persistSessionVideo(`partial_${Date.now()}`);
     setPhase("READY");
     setPauseReason(null);
@@ -2638,8 +2295,6 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
     distanceSamplesRef.current = [];
     clearActiveTrail();
     isAdvancingRef.current = false;
-    setFinalResult(null);
-    setSessionSummary(null);
     angleSnapshotsRef.current = [];
     angleTimelineRef.current = [];
     holdWindowBufferRef.current = [];
@@ -2648,15 +2303,8 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
     completedHoldWindowsRef.current = [];
     syncEpochRef.current = null;
     setSensorsReady(false);
-    setAngleSyncReport(null);
-    setTransitAngleBoxPlots(null);
     centerStanceAnglesRef.current = null;
     setCenterStanceSnapshot(null);
-    setAngleReportSavePath(null);
-    setAngleReportSaveError(null);
-    setShowDetailedModal(false);
-    setPdfExportResult(null);
-    setPdfExportError(null);
     sessionStartTimeRef.current = null;
     simCopRef.current = { x: 0.0, y: 0.0 };
     setSimCop({ x: 0.0, y: 0.0 });
@@ -2665,51 +2313,7 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
     trackersRef.current = resetTargets.map((t) => new DirectionalTargetTracker(t));
   };
 
-  const handleExportPdf = async () => {
-    if (!sessionSummary) return;
-    setIsExportingPdf(true);
-    setPdfExportError(null);
-    try {
-      // Download includes: board PDF pages + 2D angle tables (absolute + T1→T2 changes)
-      // and also writes JSON/CSV for both angle sections locally.
-      const res = await PdfReportService.generateAndSaveDirectionalReport(
-        sessionSummary,
-        angleSyncReport
-      );
-      setPdfExportResult({ filename: res.filename, filePath: res.filePath });
-      if (res.angleJsonPath) {
-        setAngleReportSavePath(res.angleJsonPath);
-      }
-    } catch (err: any) {
-      setPdfExportError(err?.message || String(err));
-    } finally {
-      setIsExportingPdf(false);
-    }
-  };
-
-  /** Landscape PDF: board PNG + paired line chart | box plot per Target (n−1)→n */
-  const handleSaveVisualReport = async () => {
-    if (!sessionSummary || !resultBoardRef.current) return;
-    setIsSavingVisualReport(true);
-    setPdfExportError(null);
-    try {
-      const res = await PdfReportService.generateAndSaveLandscapeVisualReport({
-        boardElement: resultBoardRef.current,
-        summary: sessionSummary,
-        holdSeries: sessionSummary.holdWindowErrorSeries ?? [],
-        transitBoxPlots: transitAngleBoxPlots ?? [],
-      });
-      setPdfExportResult({ filename: res.filename, filePath: res.filePath });
-    } catch (err: unknown) {
-      setPdfExportError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setIsSavingVisualReport(false);
-    }
-  };
-
-
-  // Color theme: Medical Light-Green / White
-  // Live exercise uses full content width so board + camera can grow; results already 100%.
+  // Live exercise uses full content width so board + camera can grow.
   const isLiveStage =
     phase === "CENTER_HOLD" ||
     phase === "ACTIVE" ||
@@ -2717,191 +2321,19 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
     phase === "CALIBRATING";
   return (
     <div
-      data-testid={phase === "COMPLETED" ? "directional-result-fullscreen-shell" : undefined}
-      style={
-        phase === "COMPLETED"
-          ? {
-              width: "100%",
-              height: "100%",
-              minHeight: 0,
-              flex: 1,
-              display: "flex",
-              flexDirection: "column",
-              overflow: "hidden",
-              background: "var(--bg-app, #F8FAF9)",
-              boxSizing: "border-box",
-            }
-          : {
-              width: "100%",
-              maxWidth: isLiveStage ? "100%" : "980px",
-              margin: "0 auto",
-              display: "flex",
-              flexDirection: "column",
-              gap: "18px",
-              padding: isLiveStage ? "8px 0 32px 0" : "10px 0 40px 0",
-              boxSizing: "border-box",
-            }
-      }
+      style={{
+        width: "100%",
+        maxWidth: isLiveStage ? "100%" : "980px",
+        margin: "0 auto",
+        display: "flex",
+        flexDirection: "column",
+        gap: "18px",
+        padding: isLiveStage ? "8px 0 32px 0" : "10px 0 40px 0",
+        boxSizing: "border-box",
+      }}
     >
       {/* Top Header Card */}
-      {phase === "COMPLETED" ? (
-        <div
-          style={{
-            flexShrink: 0,
-            padding: "14px 28px 10px 28px",
-            background: "var(--bg-app, #F8FAF9)",
-            borderBottom: "1px solid #E2E8F0",
-            zIndex: 10,
-          }}
-        >
-        <div
-          className="medical-card"
-          style={{
-            padding: "14px 24px",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            flexWrap: "wrap",
-            gap: "14px",
-            background: "#FFFFFF",
-            border: "1px solid var(--border-light)",
-            borderLeft: "6px solid var(--teal-primary, #0D9488)",
-            borderRadius: "16px",
-            boxShadow: "var(--shadow-card)",
-          }}
-        >
-          {/* Left: Navigation Actions & Assessment Identification */}
-          <div style={{ display: "flex", alignItems: "center", gap: "12px", flexWrap: "wrap" }}>
-            <button
-              onClick={handleBackToDashboard}
-              className="btn-primary"
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: "8px",
-                padding: "10px 18px",
-                fontSize: "0.9375rem",
-                fontWeight: 800,
-                borderRadius: "10px",
-              }}
-            >
-              <Home size={18} />
-              <span>Back to Dashboard</span>
-            </button>
-
-            {onExit && (
-              <button
-                onClick={handleExitToLibrary}
-                className="btn-secondary"
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: "6px",
-                  padding: "10px 16px",
-                  fontSize: "0.875rem",
-                  fontWeight: 600,
-                  borderRadius: "10px",
-                }}
-              >
-                <ArrowLeft size={16} />
-                <span>Return to Exercises</span>
-              </button>
-            )}
-
-            <div style={{ marginLeft: "4px" }}>
-              <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-                <h1
-                  style={{
-                    fontSize: "1.25rem",
-                    fontWeight: 800,
-                    color: "var(--text-main)",
-                    margin: 0,
-                    letterSpacing: "-0.01em",
-                  }}
-                >
-                  Directional Weight Shift &bull; Assessment Result
-                </h1>
-                <span
-                  style={{
-                    fontSize: "0.6875rem",
-                    fontWeight: 800,
-                    color: "#0F766E",
-                    background: "#CCFBF1",
-                    padding: "2px 8px",
-                    borderRadius: "6px",
-                  }}
-                >
-                  FULL SCREEN RESULT
-                </span>
-              </div>
-              <div style={{ fontSize: "0.8125rem", color: "var(--text-muted)", marginTop: "2px" }}>
-                Patient: <strong style={{ color: "var(--text-main)" }}>{patient?.fullName || "Rohan"}</strong> ({patient?.medicalRecordNumber || "MRN-2026-0841"}) &bull; Calibrated Force Plate Biomechanics
-              </div>
-            </div>
-          </div>
-
-          {/* Right: PDF Export & Restart Actions */}
-          <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
-            <button
-              onClick={handleSaveVisualReport}
-              disabled={isSavingVisualReport || isExportingPdf || !sessionSummary}
-              className="btn-primary"
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: "8px",
-                padding: "10px 20px",
-                fontSize: "0.875rem",
-                fontWeight: 800,
-                borderRadius: "10px",
-                background: "var(--teal-primary)",
-              }}
-            >
-              <Download size={16} />
-              <span>
-                {isSavingVisualReport ? "Saving landscape report…" : "Save Report"}
-              </span>
-            </button>
-
-            <button
-              onClick={handleExportPdf}
-              disabled={isExportingPdf || isSavingVisualReport || !sessionSummary}
-              className="btn-secondary"
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: "8px",
-                padding: "10px 20px",
-                fontSize: "0.875rem",
-                fontWeight: 800,
-                borderRadius: "10px",
-              }}
-            >
-              <Download size={16} />
-              <span>{isExportingPdf ? "Generating PDF..." : "Download Full Report (Board + Angles)"}</span>
-            </button>
-
-            <button
-              onClick={handleRestart}
-              className="btn-secondary"
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: "6px",
-                padding: "10px 16px",
-                fontSize: "0.875rem",
-                fontWeight: 700,
-                borderRadius: "10px",
-              }}
-            >
-              <RotateCcw size={15} />
-              <span>Restart Exercise</span>
-            </button>
-          </div>
-        </div>
-        </div>
-      ) : (
-        <div
+      <div
           className="medical-card"
           style={{
             padding: "16px 24px",
@@ -3039,7 +2471,6 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
             </div>
           </div>
         </div>
-      )}
 
       {/* Requirement 1: Prominent Real Hardware / Simulation Mode Selector (Before Start) */}
       {phase === "READY" && (
@@ -3589,11 +3020,9 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
       {/* =====================================================================
           MAIN EXERCISE VIEW
          ===================================================================== */}
-      {phase !== "COMPLETED" ? (
-        <>
-          {/* Silent session capture region: instruction + board + camera */}
-          <div
-            ref={exerciseRecordRegionRef}
+      {/* Silent session capture region: instruction + board + camera */}
+      <div
+        ref={exerciseRecordRegionRef}
             style={{
               display: "flex",
               flexDirection: "column",
@@ -5268,30 +4697,419 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
               <span>Restart</span>
             </button>
           </div>
-        </>
-      ) : (
-        /* =====================================================================
-            FINAL SESSION SUMMARY VIEW (SCROLLABLE FULL-SCREEN ASSESSMENT)
-           ===================================================================== */
+    </div>
+  );
+};
+
+interface DirectionalCompletedReportProps {
+  snapshot: DirectionalCompletedSnapshot;
+  patient?: PatientProfile;
+  onRestart: () => void;
+  onExit: () => void;
+  onNavigateToDashboard: () => void;
+}
+
+/**
+ * Isolated, memoized Result Screen component.
+ * Never subscribes to live 30–100 Hz Wii Balance Board or 10 Hz Vision streams,
+ * rendering purely from the frozen completion snapshot with single-scroller layout.
+ */
+const DirectionalCompletedReport: React.FC<DirectionalCompletedReportProps> = React.memo(({
+  snapshot,
+  patient,
+  onRestart,
+  onExit,
+  onNavigateToDashboard,
+}) => {
+  const {
+    sessionSummary,
+    targets,
+    angleSyncReport,
+    transitAngleBoxPlots,
+    centerStanceSnapshot,
+    isRealConnected,
+    isSimulationMode,
+    boardStatusLabel,
+  } = snapshot;
+
+  const resultScrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const resultBoardRef = useRef<HTMLDivElement | null>(null);
+  const [visiblePathSteps, setVisiblePathSteps] = useState<Set<number>>(
+    () => new Set(targets.map((t) => t.stepNumber))
+  );
+  const [showDetailedModal, setShowDetailedModal] = useState(false);
+  const [isExportingPdf, setIsExportingPdf] = useState(false);
+  const [isSavingVisualReport, setIsSavingVisualReport] = useState(false);
+  const [pdfExportResult, setPdfExportResult] = useState<{ filename: string; filePath: string } | null>(null);
+  const [pdfExportError, setPdfExportError] = useState<string | null>(null);
+  const [angleReportSavePath, setAngleReportSavePath] = useState<string | null>(null);
+  const [angleReportSaveError, setAngleReportSaveError] = useState<string | null>(null);
+  const [isSavingAngleReport, setIsSavingAngleReport] = useState(false);
+
+  // Scroll to top cleanly when a completed session snapshot mounts and allow immediate keyboard scrolling
+  useEffect(() => {
+    const el = resultScrollContainerRef.current;
+    if (el) {
+      el.scrollTop = 0;
+      el.focus({ preventScroll: true });
+    }
+  }, [sessionSummary]);
+
+  // Reset visible path filters when a different session snapshot loads
+  useEffect(() => {
+    const steps = sessionSummary.targets.map((t) => t.stepNumber);
+    setVisiblePathSteps(new Set(steps.length > 0 ? steps : targets.map((t) => t.stepNumber)));
+  }, [sessionSummary, targets]);
+
+  // Auto-save board-synced 2D angle report locally once per completed session
+  useEffect(() => {
+    if (!angleSyncReport || angleSyncReport.snapshots.length === 0) return;
+    let cancelled = false;
+    setIsSavingAngleReport(true);
+    setAngleReportSaveError(null);
+    void (async () => {
+      try {
+        const saved = await Pose2DAngleReportService.saveLocally(angleSyncReport, {
+          sessionId: sessionSummary.sessionId,
+          patientId: sessionSummary.patientId,
+          patientName: sessionSummary.patientName,
+          sessionDate: sessionSummary.sessionDate,
+          isRealHardware: sessionSummary.isRealHardware,
+        });
+        if (!cancelled) setAngleReportSavePath(saved.jsonPath);
+      } catch (err: unknown) {
+        if (!cancelled) {
+          setAngleReportSaveError(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        if (!cancelled) setIsSavingAngleReport(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [angleSyncReport, sessionSummary]);
+
+  const perTargetPaths = useMemo(() => {
+    return sessionSummary.targets.map((t, index) => {
+      const points = t.samples.map((s) => mapCopToBoard(s.copX, s.copY));
+      const pathSegments = buildInsideOutsideSegments(
+        t.samples,
+        t.targetX,
+        t.targetY,
+        t.toleranceMm ?? t.tolerance * WII_BOARD_DIMENSIONS.halfDistanceXMm
+      );
+      const prev = index > 0 ? sessionSummary.targets[index - 1] : null;
+      const transitSeconds = computeApproachTransitSeconds(t, prev);
+      // Combine all arrowheads per target into one compound <path> d string
+      const arrowChunks: string[] = [];
+      for (const seg of pathSegments) {
+        const { pathD } = buildDirectionalArrowPathD(seg.points, seg.isInside ? 10 : 6.5);
+        if (pathD) arrowChunks.push(pathD);
+      }
+      const arrowsD = arrowChunks.join(" ");
+      const approachSeg = pathSegments.find((seg) => !seg.isInside) ?? pathSegments[0];
+      const transitLabelPos = approachSeg ? midpointOfPoints(approachSeg.points) : null;
+
+      return {
+        name: t.name,
+        shortLabel: t.shortLabel,
+        stepNumber: t.stepNumber,
+        fromStep: prev ? prev.stepNumber : Math.max(0, t.stepNumber - 1),
+        color: pathColorForStep(t.stepNumber),
+        isCompleted: t.isCompleted,
+        isTargetReached: Boolean(t.isTargetReached),
+        timeInsideSeconds: t.timeInsideSeconds,
+        requiredHoldDurationSeconds: t.requiredHoldDurationSeconds,
+        actualSuccessfulHoldDurationSeconds: t.actualSuccessfulHoldDurationSeconds,
+        accuracyPercentage: t.accuracyPercentage,
+        sensorQuality: t.sensorQuality,
+        hasData: t.samples.length > 0,
+        points,
+        pathSegments,
+        arrowsD,
+        transitSeconds,
+        transitLabelPos,
+        targetBoardPos: mapCopToBoard(t.targetX, t.targetY),
+        tolerance: t.tolerance,
+        toleranceMm: t.toleranceMm ?? t.tolerance * WII_BOARD_DIMENSIONS.halfDistanceXMm,
+      };
+    });
+  }, [sessionSummary]);
+
+  const rewardSummary = useMemo(
+    () => buildSessionRewardSummary(sessionSummary),
+    [sessionSummary]
+  );
+
+  const togglePathStep = useCallback((step: number) => {
+    setVisiblePathSteps((prev) => {
+      const next = new Set(prev);
+      if (next.has(step)) next.delete(step);
+      else next.add(step);
+      return next;
+    });
+  }, []);
+
+  const handleRestart = onRestart;
+  const handleBackToDashboard = onNavigateToDashboard;
+  const handleExitToLibrary = onExit;
+
+  const handleExportPdf = useCallback(async () => {
+    setIsExportingPdf(true);
+    setPdfExportError(null);
+    try {
+      const res = await PdfReportService.generateAndSaveDirectionalReport(
+        sessionSummary,
+        angleSyncReport
+      );
+      setPdfExportResult({ filename: res.filename, filePath: res.filePath });
+      if (res.angleJsonPath) {
+        setAngleReportSavePath(res.angleJsonPath);
+      }
+    } catch (err: unknown) {
+      setPdfExportError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsExportingPdf(false);
+    }
+  }, [sessionSummary, angleSyncReport]);
+
+  const handleSaveVisualReport = useCallback(async () => {
+    if (!resultBoardRef.current) return;
+    setIsSavingVisualReport(true);
+    setPdfExportError(null);
+    try {
+      const res = await PdfReportService.generateAndSaveLandscapeVisualReport({
+        boardElement: resultBoardRef.current,
+        summary: sessionSummary,
+        holdSeries: sessionSummary.holdWindowErrorSeries ?? [],
+        transitBoxPlots: transitAngleBoxPlots ?? [],
+      });
+      setPdfExportResult({ filename: res.filename, filePath: res.filePath });
+    } catch (err: unknown) {
+      setPdfExportError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsSavingVisualReport(false);
+    }
+  }, [sessionSummary, transitAngleBoxPlots]);
+
+  const handleSaveAngleReportAgain = useCallback(async () => {
+    if (!angleSyncReport) return;
+    setIsSavingAngleReport(true);
+    setAngleReportSaveError(null);
+    try {
+      const saved = await Pose2DAngleReportService.saveLocally(angleSyncReport, {
+        sessionId: sessionSummary.sessionId,
+        patientId: sessionSummary.patientId,
+        patientName: sessionSummary.patientName,
+        sessionDate: sessionSummary.sessionDate,
+        isRealHardware: sessionSummary.isRealHardware,
+      });
+      setAngleReportSavePath(saved.jsonPath);
+    } catch (err: unknown) {
+      setAngleReportSaveError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsSavingAngleReport(false);
+    }
+  }, [angleSyncReport, sessionSummary]);
+
+  return (
+    <>
+      {/* Compact fixed top bar (leaves maximum unobstructed vertical viewport for scrolling) */}
+      <div
+        style={{
+          flexShrink: 0,
+          padding: "8px 20px",
+          background: "var(--bg-app, #F8FAF9)",
+          borderBottom: "1px solid #E2E8F0",
+          zIndex: 10,
+        }}
+      >
         <div
-          ref={resultScrollContainerRef}
-          data-testid="directional-result-scroll-container"
+          className="medical-card"
           style={{
-            flex: 1,
-            minHeight: 0,
-            width: "100%",
-            overflowY: "auto",
-            overflowX: "hidden",
-            WebkitOverflowScrolling: "touch",
+            padding: "10px 16px",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            flexWrap: "wrap",
+            gap: "10px 14px",
+            background: "#FFFFFF",
+            border: "1px solid var(--border-light)",
+            borderLeft: "5px solid var(--teal-primary, #0D9488)",
+            borderRadius: "12px",
+            boxShadow: "var(--shadow-card)",
           }}
         >
+          {/* Left: Navigation Actions & Assessment Identification */}
+          <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
+            <button
+              onClick={handleBackToDashboard}
+              className="btn-primary"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: "6px",
+                padding: "8px 14px",
+                fontSize: "0.8125rem",
+                fontWeight: 800,
+                borderRadius: "9px",
+              }}
+            >
+              <Home size={16} />
+              <span>Back to Dashboard</span>
+            </button>
+
+            <button
+              onClick={handleExitToLibrary}
+              className="btn-secondary"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: "6px",
+                padding: "8px 12px",
+                fontSize: "0.8125rem",
+                fontWeight: 600,
+                borderRadius: "9px",
+              }}
+            >
+              <ArrowLeft size={15} />
+              <span>Return to Exercises</span>
+            </button>
+
+            <div style={{ marginLeft: "4px" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                <h1
+                  style={{
+                    fontSize: "1.0625rem",
+                    fontWeight: 800,
+                    color: "var(--text-main)",
+                    margin: 0,
+                    letterSpacing: "-0.01em",
+                  }}
+                >
+                  Directional Weight Shift &bull; Assessment Result
+                </h1>
+                <span
+                  style={{
+                    fontSize: "0.625rem",
+                    fontWeight: 800,
+                    color: "#0F766E",
+                    background: "#CCFBF1",
+                    padding: "2px 7px",
+                    borderRadius: "5px",
+                  }}
+                >
+                  FULL SCREEN RESULT
+                </span>
+                <span
+                  style={{
+                    fontSize: "0.625rem",
+                    fontWeight: 700,
+                    color: isSimulationMode ? "#92400E" : "#166534",
+                    background: isSimulationMode ? "#FEF3C7" : "#DCFCE7",
+                    padding: "2px 7px",
+                    borderRadius: "5px",
+                  }}
+                >
+                  {boardStatusLabel}
+                </span>
+              </div>
+              <div style={{ fontSize: "0.75rem", color: "var(--text-muted)", marginTop: "1px" }}>
+                Patient: <strong style={{ color: "var(--text-main)" }}>{patient?.fullName || "Rohan"}</strong> ({patient?.medicalRecordNumber || "MRN-2026-0841"})
+              </div>
+            </div>
+          </div>
+
+          {/* Right: PDF Export & Restart Actions */}
+          <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+            <button
+              onClick={handleSaveVisualReport}
+              disabled={isSavingVisualReport || isExportingPdf || !sessionSummary}
+              className="btn-primary"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: "6px",
+                padding: "8px 14px",
+                fontSize: "0.8125rem",
+                fontWeight: 800,
+                borderRadius: "9px",
+                background: "var(--teal-primary)",
+              }}
+            >
+              <Download size={15} />
+              <span>
+                {isSavingVisualReport ? "Saving landscape report…" : "Save Report"}
+              </span>
+            </button>
+
+            <button
+              onClick={handleExportPdf}
+              disabled={isExportingPdf || isSavingVisualReport || !sessionSummary}
+              className="btn-secondary"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: "6px",
+                padding: "8px 14px",
+                fontSize: "0.8125rem",
+                fontWeight: 800,
+                borderRadius: "9px",
+              }}
+            >
+              <Download size={15} />
+              <span>{isExportingPdf ? "Generating PDF..." : "Download Full Report (Board + Angles)"}</span>
+            </button>
+
+            <button
+              onClick={handleRestart}
+              className="btn-secondary"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: "6px",
+                padding: "8px 12px",
+                fontSize: "0.8125rem",
+                fontWeight: 700,
+                borderRadius: "9px",
+              }}
+            >
+              <RotateCcw size={14} />
+              <span>Restart Exercise</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Single authoritative full-height vertical scroll container */}
+      <div
+        ref={resultScrollContainerRef}
+        data-testid="directional-result-scroll-container"
+        className="directional-result-scroll"
+        tabIndex={-1}
+        style={{
+          flex: 1,
+          minHeight: 0,
+          width: "100%",
+          overflowY: "auto",
+          overflowX: "hidden",
+          scrollbarGutter: "stable",
+          touchAction: "pan-y",
+          WebkitOverflowScrolling: "touch",
+          overscrollBehavior: "contain",
+          outline: "none",
+        }}
+      >
         <div
           style={{
             display: "flex",
             flexDirection: "column",
             gap: "20px",
             width: "100%",
-            padding: "20px 32px 72px 32px",
+            maxWidth: "1520px",
+            margin: "0 auto",
+            padding: "20px 28px 56px 28px",
             boxSizing: "border-box",
           }}
         >
@@ -5402,7 +5220,7 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
               >
                 {sessionSummary?.allTargetsCompleted
                   ? "All 5 Directional Targets Completed"
-                  : `${sessionSummary?.completedTargetsCount ?? completedCount} of 5 Targets Completed`}
+                  : `${sessionSummary?.completedTargetsCount ?? 0} of ${targets.length || 5} Targets Completed`}
               </h2>
 
               <p
@@ -5706,24 +5524,19 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
                             );
                           })}
 
-                          {/* Unfilled chevrons (>) along the path */}
-                          {tp.arrows.map((a, aIdx) => (
-                            <g
-                              key={`${tp.name}-arrow-${aIdx}`}
-                              transform={`translate(${a.x.toFixed(2)}, ${a.y.toFixed(2)}) rotate(${a.angleDeg.toFixed(1)})`}
-                            >
-                              <polyline
-                                points="-0.85,-0.85 0.55,0 -0.85,0.85"
-                                fill="none"
-                                stroke={tp.color}
-                                strokeWidth="0.7"
-                                strokeLinecap="round"
-                                strokeLinejoin="round"
-                                vectorEffect="non-scaling-stroke"
-                                opacity="0.95"
-                              />
-                            </g>
-                          ))}
+                          {/* Compound SVG path rendering all unfilled directional chevrons (`>`) in 1 DOM node */}
+                          {tp.arrowsD && (
+                            <path
+                              d={tp.arrowsD}
+                              fill="none"
+                              stroke={tp.color}
+                              strokeWidth="0.7"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                              vectorEffect="non-scaling-stroke"
+                              opacity="0.95"
+                            />
+                          )}
 
                           {/* Start/End (S/E) are HTML overlays below — filled with path color */}
                         </g>
@@ -6680,196 +6493,7 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
               </div>
 
               {sessionSummary.holdWindowErrorSeries.map((series) => (
-                <div
-                  key={series.targetId}
-                  style={{
-                    border: "1px solid #E2E8F0",
-                    borderRadius: "12px",
-                    overflow: "hidden",
-                    background: "#FFFFFF",
-                  }}
-                >
-                  <div
-                    style={{
-                      display: "flex",
-                      flexWrap: "wrap",
-                      gap: "12px 20px",
-                      alignItems: "center",
-                      padding: "12px 16px",
-                      background: "#F0FDFA",
-                      borderBottom: "1px solid #CCFBF1",
-                    }}
-                  >
-                    <div style={{ fontWeight: 800, color: "#0F172A" }}>
-                      Target {series.stepNumber} · {series.shortLabel}
-                    </div>
-                    <div style={{ fontSize: "0.75rem", color: "#64748B" }}>
-                      {series.sampleCount} frames · hold {series.requiredHoldDurationSeconds}s
-                      {series.finalHoldStartFrameIndex != null &&
-                        series.finalHoldEndFrameIndex != null && (
-                          <>
-                            {" "}
-                            · final hold frames {series.finalHoldStartFrameIndex}–
-                            {series.finalHoldEndFrameIndex}
-                          </>
-                        )}
-                    </div>
-                    <div
-                      style={{
-                        display: "inline-flex",
-                        flexWrap: "wrap",
-                        alignItems: "center",
-                        gap: "6px 10px",
-                        fontSize: "0.75rem",
-                        fontFamily: "var(--font-mono)",
-                        color: "#0F766E",
-                      }}
-                    >
-                      <span style={{ display: "inline-flex", alignItems: "center" }}>
-                        mean {series.meanErrorMm?.toFixed(1) ?? "--"} mm
-                        <MetricInfoButton
-                          what="Average per-frame distance error (mm) during this target’s completed hold."
-                          meaning="Typical miss from the target center across all recorded hold frames. Lower is better."
-                          how="mean = (1/N) × Σ e_mm(i) over all frames from first border hit through leave/re-enter until hold complete."
-                        />
-                      </span>
-                      <span style={{ display: "inline-flex", alignItems: "center" }}>
-                        RMS {series.rmsErrorMm?.toFixed(1) ?? "--"} mm
-                        <MetricInfoButton
-                          what="Root-mean-square of per-frame distance errors (mm)."
-                          meaning="Overall miss that weights larger spikes more heavily than the plain average. Usually ≥ mean."
-                          how="RMS = √((1/N) × Σ e_mm(i)²) over the same first-hit→completion frame window."
-                        />
-                      </span>
-                      <span>
-                        min {series.minErrorMm?.toFixed(1) ?? "--"} · max{" "}
-                        {series.maxErrorMm?.toFixed(1) ?? "--"}
-                      </span>
-                    </div>
-                  </div>
-
-                  <div style={{ padding: "0 12px 8px" }}>
-                    <HoldWindowMovementGraph series={series} />
-                  </div>
-
-                  <div style={{ maxHeight: 260, overflow: "auto" }}>
-                    <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "0.75rem" }}>
-                      <thead>
-                        <tr style={{ background: "#F8FAFC", color: "#475569", position: "sticky", top: 0, zIndex: 2 }}>
-                          <th style={{ padding: "8px 10px", textAlign: "left", whiteSpace: "nowrap" }}>
-                            Frame
-                            <MetricInfoButton {...HOLD_FRAME_COLUMN_INFO.frame} />
-                          </th>
-                          <th style={{ padding: "8px 10px", textAlign: "left", whiteSpace: "nowrap" }}>
-                            Target (x₁,y₁)
-                            <MetricInfoButton {...HOLD_FRAME_COLUMN_INFO.target} />
-                          </th>
-                          <th style={{ padding: "8px 10px", textAlign: "left", whiteSpace: "nowrap" }}>
-                            COP (xₜ,yₜ)
-                            <MetricInfoButton {...HOLD_FRAME_COLUMN_INFO.cop} />
-                          </th>
-                          <th style={{ padding: "8px 10px", textAlign: "left", whiteSpace: "nowrap" }}>
-                            Error mm
-                            <MetricInfoButton {...HOLD_FRAME_COLUMN_INFO.errorMm} />
-                          </th>
-                          <th style={{ padding: "8px 10px", textAlign: "left", whiteSpace: "nowrap" }}>
-                            Error norm
-                            <MetricInfoButton {...HOLD_FRAME_COLUMN_INFO.errorNorm} />
-                          </th>
-                          <th style={{ padding: "8px 10px", textAlign: "left", whiteSpace: "nowrap" }}>
-                            Pose
-                            <MetricInfoButton {...HOLD_FRAME_COLUMN_INFO.pose} align="right" />
-                          </th>
-                          <th style={{ padding: "8px 10px", textAlign: "left", whiteSpace: "nowrap" }}>
-                            Hold t (ms)
-                            <MetricInfoButton {...HOLD_FRAME_COLUMN_INFO.holdRel} align="right" />
-                          </th>
-                          <th style={{ padding: "8px 10px", textAlign: "left", whiteSpace: "nowrap" }}>
-                            Board t (ms)
-                            <MetricInfoButton {...HOLD_FRAME_COLUMN_INFO.boardRel} align="right" />
-                          </th>
-                          <th style={{ padding: "8px 10px", textAlign: "left", whiteSpace: "nowrap" }}>
-                            Cam t (ms)
-                            <MetricInfoButton {...HOLD_FRAME_COLUMN_INFO.visionRel} align="right" />
-                          </th>
-                          <th style={{ padding: "8px 10px", textAlign: "left", whiteSpace: "nowrap" }}>
-                            Skew ms
-                            <MetricInfoButton {...HOLD_FRAME_COLUMN_INFO.skew} align="right" />
-                          </th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {series.samples.map((s) => {
-                          const inFinalHold =
-                            series.finalHoldStartFrameIndex != null &&
-                            series.finalHoldEndFrameIndex != null &&
-                            s.frameIndex >= series.finalHoldStartFrameIndex &&
-                            s.frameIndex <= series.finalHoldEndFrameIndex;
-                          return (
-                          <tr
-                            key={`${series.targetId}-${s.frameIndex}`}
-                            style={{
-                              borderTop: "1px solid #F1F5F9",
-                              background: inFinalHold ? "rgba(16, 185, 129, 0.12)" : undefined,
-                            }}
-                          >
-                            <td style={{ padding: "7px 10px", fontFamily: "var(--font-mono)" }}>
-                              {s.frameIndex}
-                              {inFinalHold ? (
-                                <span
-                                  style={{
-                                    marginLeft: 6,
-                                    fontSize: "0.5625rem",
-                                    fontWeight: 800,
-                                    color: "#059669",
-                                    textTransform: "uppercase",
-                                  }}
-                                >
-                                  hold
-                                </span>
-                              ) : null}
-                            </td>
-                            <td style={{ padding: "7px 10px", fontFamily: "var(--font-mono)", color: "#64748B" }}>
-                              ({s.targetX.toFixed(3)}, {s.targetY.toFixed(3)})
-                            </td>
-                            <td style={{ padding: "7px 10px", fontFamily: "var(--font-mono)", fontWeight: 700 }}>
-                              ({s.copX.toFixed(3)}, {s.copY.toFixed(3)})
-                            </td>
-                            <td
-                              style={{
-                                padding: "7px 10px",
-                                fontFamily: "var(--font-mono)",
-                                fontWeight: 800,
-                                color: "#0F766E",
-                              }}
-                            >
-                              {s.errorMm.toFixed(2)}
-                            </td>
-                            <td style={{ padding: "7px 10px", fontFamily: "var(--font-mono)", color: "#64748B" }}>
-                              {s.errorNorm.toFixed(4)}
-                            </td>
-                            <td style={{ padding: "7px 10px", color: s.hasPose ? "#059669" : "#D97706" }}>
-                              {s.hasPose ? "yes" : "no"}
-                            </td>
-                            <td style={{ padding: "7px 10px", fontFamily: "var(--font-mono)", fontWeight: 700, color: "#0F766E" }}>
-                              {s.holdRelMs !== null && s.holdRelMs !== undefined ? s.holdRelMs : "--"}
-                            </td>
-                            <td style={{ padding: "7px 10px", fontFamily: "var(--font-mono)", color: "#64748B" }}>
-                              {s.boardRelMs !== null && s.boardRelMs !== undefined ? s.boardRelMs : "--"}
-                            </td>
-                            <td style={{ padding: "7px 10px", fontFamily: "var(--font-mono)", color: "#64748B" }}>
-                              {s.visionRelMs !== null && s.visionRelMs !== undefined ? s.visionRelMs : "--"}
-                            </td>
-                            <td style={{ padding: "7px 10px", fontFamily: "var(--font-mono)", color: "#94A3B8" }}>
-                              {s.timeSkewMs !== null ? s.timeSkewMs : "--"}
-                            </td>
-                          </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
+                <DirectionalHoldWindowCard key={series.targetId} series={series} />
               ))}
             </div>
           )}
@@ -6900,25 +6524,7 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
                 isSaving={isSavingAngleReport}
                 savedJsonPath={angleReportSavePath}
                 saveError={angleReportSaveError}
-                onSaveAgain={async () => {
-                  if (!angleSyncReport || !sessionSummary) return;
-                  setIsSavingAngleReport(true);
-                  setAngleReportSaveError(null);
-                  try {
-                    const saved = await Pose2DAngleReportService.saveLocally(angleSyncReport, {
-                      sessionId: sessionSummary.sessionId,
-                      patientId: sessionSummary.patientId,
-                      patientName: sessionSummary.patientName,
-                      sessionDate: sessionSummary.sessionDate,
-                      isRealHardware: sessionSummary.isRealHardware,
-                    });
-                    setAngleReportSavePath(saved.jsonPath);
-                  } catch (err: unknown) {
-                    setAngleReportSaveError(err instanceof Error ? err.message : String(err));
-                  } finally {
-                    setIsSavingAngleReport(false);
-                  }
-                }}
+                onSaveAgain={handleSaveAngleReportAgain}
               />
             </div>
           )}
@@ -7472,9 +7078,8 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
             </div>
 
             {/* Button E: Return to Exercises */}
-            {onExit && (
-              <button
-                onClick={handleExitToLibrary}
+            <button
+              onClick={handleExitToLibrary}
                 className="btn-ghost"
                 style={{
                   padding: "12px 20px",
@@ -7488,7 +7093,6 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
                 <ArrowLeft size={16} />
                 <span>Return to Exercises</span>
               </button>
-            )}
           </div>
 
           {/* 7. Detailed Report Modal */}
@@ -7727,9 +7331,96 @@ export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExer
             </div>
           )}
         </div>
-        </div>
-      )}
-    </div>
+      </div>
+    </>
+  );
+});
+
+export const DirectionalWeightShiftExercise: React.FC<DirectionalWeightShiftExerciseProps> = ({
+  patient,
+  onExit,
+  onResultFullScreenChange,
+  onNavigateToDashboard,
+}) => {
+  const [completedSnapshot, setCompletedSnapshot] = useState<DirectionalCompletedSnapshot | null>(null);
+  const [restartNonce, setRestartNonce] = useState(0);
+  const phase: "LIVE" | "COMPLETED" = completedSnapshot ? "COMPLETED" : "LIVE";
+
+  const onExitRef = useRef(onExit);
+  onExitRef.current = onExit;
+  const onNavigateToDashboardRef = useRef(onNavigateToDashboard);
+  onNavigateToDashboardRef.current = onNavigateToDashboard;
+  const onResultFullScreenChangeRef = useRef(onResultFullScreenChange);
+  onResultFullScreenChangeRef.current = onResultFullScreenChange;
+
+  useEffect(() => {
+    onResultFullScreenChangeRef.current?.(phase === "COMPLETED");
+  }, [phase]);
+
+  useEffect(() => {
+    return () => {
+      onResultFullScreenChangeRef.current?.(false);
+    };
+  }, []);
+
+  const handleComplete = useCallback((snapshot: DirectionalCompletedSnapshot) => {
+    setCompletedSnapshot(snapshot);
+  }, []);
+
+  const handleRestartSession = useCallback(() => {
+    onResultFullScreenChangeRef.current?.(false);
+    setCompletedSnapshot(null);
+    setRestartNonce((n) => n + 1);
+  }, []);
+
+  const stableOnExit = useCallback(() => {
+    onResultFullScreenChangeRef.current?.(false);
+    onExitRef.current?.();
+  }, []);
+
+  const stableOnNavigateToDashboard = useCallback(() => {
+    onResultFullScreenChangeRef.current?.(false);
+    if (onNavigateToDashboardRef.current) {
+      onNavigateToDashboardRef.current();
+    } else {
+      onExitRef.current?.();
+    }
+  }, []);
+
+  if (phase === "COMPLETED" && completedSnapshot) {
+    return (
+      <div
+        data-testid={phase === "COMPLETED" ? "directional-result-fullscreen-shell" : undefined}
+        style={{
+          width: "100%",
+          height: "100%",
+          minHeight: 0,
+          flex: 1,
+          display: "flex",
+          flexDirection: "column",
+          overflow: "hidden",
+          background: "var(--bg-app, #F8FAF9)",
+          boxSizing: "border-box",
+        }}
+      >
+        <DirectionalCompletedReport
+          snapshot={completedSnapshot}
+          patient={patient}
+          onRestart={handleRestartSession}
+          onExit={stableOnExit}
+          onNavigateToDashboard={stableOnNavigateToDashboard}
+        />
+      </div>
+    );
+  }
+
+  return (
+    <DirectionalLiveSession
+      key={restartNonce}
+      patient={patient}
+      onExit={stableOnExit}
+      onComplete={handleComplete}
+    />
   );
 };
 

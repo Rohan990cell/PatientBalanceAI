@@ -3,7 +3,7 @@ import {
   CanvasSource,
   Mp4OutputFormat,
   Output,
-  QUALITY_HIGH,
+  QUALITY_MEDIUM,
 } from "mediabunny";
 
 export interface ExerciseRegionRecorderOptions {
@@ -83,8 +83,10 @@ export class ExerciseRegionRecorder {
 
     const rect = root.getBoundingClientRect();
     const cssLong = Math.max(rect.width, rect.height, 1);
-    const hdScale = 1920 / cssLong;
-    const outScale = Math.min(2, Math.max(this.scale, hdScale));
+    // Cap video capture at 1280px long-edge & QUALITY_MEDIUM so live gameplay & final MP4 export never stall WebView2
+    const targetLong = Math.min(1280, Math.max(720, cssLong));
+    const hdScale = targetLong / cssLong;
+    const outScale = Math.min(1.5, Math.max(this.scale * 0.85, hdScale));
     const { w, h } = evenSize(rect.width * outScale, rect.height * outScale);
     this.canvas.width = w;
     this.canvas.height = h;
@@ -97,7 +99,7 @@ export class ExerciseRegionRecorder {
       });
       const videoSource = new CanvasSource(this.canvas, {
         codec: "avc",
-        quality: QUALITY_HIGH,
+        quality: QUALITY_MEDIUM,
         keyFrameInterval: 1.5,
         latencyMode: "realtime",
         sizeChangeBehavior: "fill",
@@ -138,6 +140,11 @@ export class ExerciseRegionRecorder {
     const deadline = performance.now() + 3000;
     while (this.encoding && performance.now() < deadline) {
       await sleep(30);
+    }
+
+    // Yield briefly before finalizing/muxing so Completed Results paint immediately without UI hitch
+    if (options.save) {
+      await sleep(120);
     }
 
     let blob: Blob | null = null;
@@ -326,9 +333,9 @@ export async function saveVideoBlob(blob: Blob, filename: string): Promise<strin
     try {
       const { invoke } = await import("@tauri-apps/api/core");
       const buf = new Uint8Array(await blob.arrayBuffer());
-      const savedPath = await invoke<string>("save_download_file", {
-        filename: safeName,
-        fileBytes: Array.from(buf),
+      // Transfer raw Uint8Array directly via Tauri IPC binary payload (zero Array.from / JSON.stringify freeze)
+      const savedPath = await invoke<string>("save_download_file", buf, {
+        headers: { "x-filename": encodeURIComponent(safeName) },
       });
       return savedPath;
     } catch (err) {

@@ -259,6 +259,25 @@ p, span, label {
   background: #94A3B8;
 }
 
+.directional-result-scroll::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+.directional-result-scroll::-webkit-scrollbar-track {
+  background: #F1F5F9;
+}
+
+.directional-result-scroll::-webkit-scrollbar-thumb {
+  background: #94A3B8;
+  border-radius: 9999px;
+  border: 2px solid #F1F5F9;
+}
+
+.directional-result-scroll::-webkit-scrollbar-thumb:hover {
+  background: #64748B;
+}
+
 /* ==========================================================================
    Phase 3 Real-Time Balance Graphs Responsive 3-Column Grid
    ========================================================================== */

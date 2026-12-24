@@ -44,7 +44,7 @@ function jointLabel(key: Pose2DAngleMetricKey): string {
  * 1) Center-stance person image + angle vectors + mid-hip coords
  * 2) Speedometers with min / median / max sticks
  */
-export const Pose2DAngleSyncReport: React.FC<Pose2DAngleSyncReportProps> = ({
+export const Pose2DAngleSyncReport: React.FC<Pose2DAngleSyncReportProps> = React.memo(({
   report = null,
   centerStance = null,
   transitBoxPlots = null,
@@ -213,7 +213,7 @@ export const Pose2DAngleSyncReport: React.FC<Pose2DAngleSyncReportProps> = ({
             <div
               style={{
                 display: "grid",
-                gridTemplateColumns: "repeat(6, minmax(0, 1fr))",
+                gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))",
                 gap: "12px",
                 width: "100%",
               }}
@@ -252,7 +252,7 @@ export const Pose2DAngleSyncReport: React.FC<Pose2DAngleSyncReportProps> = ({
             <div
               style={{
                 display: "grid",
-                gridTemplateColumns: "repeat(6, minmax(0, 1fr))",
+                gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))",
                 gap: "12px",
                 width: "100%",
               }}
@@ -324,4 +324,4 @@ export const Pose2DAngleSyncReport: React.FC<Pose2DAngleSyncReportProps> = ({
       )}
     </div>
   );
-};
+});

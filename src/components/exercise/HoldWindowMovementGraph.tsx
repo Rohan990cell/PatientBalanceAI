@@ -10,7 +10,7 @@ interface HoldWindowMovementGraphProps {
  * X = seconds since first border hit (holdRelMs / 1000). Ticks at 0, 1, 2, 3…
  * Green band = final continuous successful hold.
  */
-export const HoldWindowMovementGraph: React.FC<HoldWindowMovementGraphProps> = ({ series }) => {
+export const HoldWindowMovementGraph: React.FC<HoldWindowMovementGraphProps> = React.memo(({ series }) => {
   const chart = useMemo(() => {
     const samples = series.samples;
     if (samples.length === 0) return null;
@@ -276,4 +276,4 @@ export const HoldWindowMovementGraph: React.FC<HoldWindowMovementGraphProps> = (
       </svg>
     </div>
   );
-};
+});
