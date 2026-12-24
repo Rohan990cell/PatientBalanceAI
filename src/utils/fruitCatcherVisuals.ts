@@ -27,6 +27,12 @@ export const ORCHARD_ENVIRONMENT_ASSETS = {
   cloudCirrus: "src/assets/orchard/cloud_cirrus.png",
 } as const;
 
+export const BOMB_HAZARD_VISUAL_SPEC = {
+  ariaLabel: "Dangerous 3D Metallic Game Bomb",
+  assetRelativePath: "src/assets/hazards/bomb.png",
+  gameplaySizePx: 74,
+} as const;
+
 export interface RealisticFruitVisualSpec {
   type: FruitType;
   displayName: string;

@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { ALL_FRUIT_TYPES, FRUIT_SPECS } from "./fruitCatcherGame";
 import {
+  BOMB_HAZARD_VISUAL_SPEC,
   getRealisticFruitDisplaySizePx,
   ORCHARD_BASKET_DIMENSIONS,
   ORCHARD_ENVIRONMENT_ASSETS,
@@ -80,7 +81,22 @@ describe("Fruit Catcher — Realistic 3D Fruit Visual Upgrade", () => {
     assert.ok(source.includes("OrchardSceneBackdrop"), "Upgraded OrchardSceneBackdrop should be rendered");
     assert.ok(source.includes("WovenOrchardBasket"), "Upgraded WovenOrchardBasket should be rendered");
     assert.ok(source.includes("OrchardCatchBasket"), "Orchard basket wrapper must be preserved");
-    assert.ok(source.includes("CartoonBombSprite"), "Bomb hazard sprite must be preserved");
+    assert.ok(source.includes("RealisticBombModel"), "Upgraded 3D RealisticBombModel should be used");
+    assert.ok(source.includes("CartoonBombSprite"), "Bomb hazard compatibility export must be preserved");
+    assert.ok(source.includes("bomb-warning-beacon"), "Bomb glowing red warning beacon should be rendered");
+    assert.ok(source.includes("bomb-fuse-flame"), "Bomb flickering burning fuse flame should be rendered");
+
+    const bombAssetPath = path.resolve(process.cwd(), BOMB_HAZARD_VISUAL_SPEC.assetRelativePath);
+    assert.ok(fs.existsSync(bombAssetPath), `Missing local bomb asset: ${bombAssetPath}`);
+    const bombBuf = fs.readFileSync(bombAssetPath);
+    assert.ok(
+      bombBuf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])),
+      "Invalid PNG header for 3D bomb asset"
+    );
+    assert.ok(
+      BOMB_HAZARD_VISUAL_SPEC.gameplaySizePx > REALISTIC_FRUIT_VISUAL_SPECS.watermelon.gameplaySizePx,
+      "Bomb should be larger and immediately distinguishable from every fruit"
+    );
   });
 
   it("verifies all realistic orchard environment assets exist locally and basket preserves 156x74 hitbox dimensions", () => {

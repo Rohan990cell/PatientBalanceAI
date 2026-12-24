@@ -67,6 +67,7 @@ import {
   WovenOrchardBasket,
 } from "./OrchardEnvironment";
 import {
+  BOMB_HAZARD_VISUAL_SPEC,
   getRealisticFruitDisplaySizePx,
   REALISTIC_FRUIT_VISUAL_SPECS,
 } from "../../utils/fruitCatcherVisuals";
@@ -75,6 +76,7 @@ import orangeFruitImg from "../../assets/fruits/orange.png";
 import bananaFruitImg from "../../assets/fruits/banana.png";
 import strawberryFruitImg from "../../assets/fruits/strawberry.png";
 import watermelonFruitImg from "../../assets/fruits/watermelon.png";
+import bombHazardImg from "../../assets/hazards/bomb.png";
 
 export interface FruitCatcherExerciseProps {
   patient?: PatientProfile;
@@ -190,112 +192,301 @@ const RealisticFruitModel: React.FC<{
   );
 });
 
-/** Clearly recognizable dangerous cartoon game bomb: dark charcoal sphere, burning fuse, glowing spark, & warning badge. */
-export const CartoonBombSprite: React.FC<{ size?: number }> = ({ size = 58 }) => (
-  <svg width={size} height={size} viewBox="0 0 64 64" fill="none" aria-label="Dangerous Bomb">
-    <defs>
-      <radialGradient id="bombWarningAura" cx="50%" cy="56%" r="50%">
-        <stop offset="0%" stopColor="#EF4444" stopOpacity="0.32" />
-        <stop offset="65%" stopColor="#F97316" stopOpacity="0.16" />
-        <stop offset="100%" stopColor="#EF4444" stopOpacity="0" />
-      </radialGradient>
-      <radialGradient id="bombSphereGrad" cx="34%" cy="32%" r="68%">
-        <stop offset="0%" stopColor="#64748B" />
-        <stop offset="28%" stopColor="#334155" />
-        <stop offset="65%" stopColor="#0F172A" />
-        <stop offset="100%" stopColor="#020617" />
-      </radialGradient>
-      <linearGradient id="bombCollarGrad" x1="25" y1="16" x2="37" y2="21" gradientUnits="userSpaceOnUse">
-        <stop offset="0%" stopColor="#94A3B8" />
-        <stop offset="50%" stopColor="#475569" />
-        <stop offset="100%" stopColor="#1E293B" />
-      </linearGradient>
-    </defs>
+const BOMB_ANIMATION_KEYFRAMES_CSS = `
+  @keyframes bombWarningAuraPulse {
+    0%, 100% {
+      transform: translate(-50%, -50%) scale(0.95);
+      opacity: 0.45;
+    }
+    50% {
+      transform: translate(-50%, -50%) scale(1.06);
+      opacity: 0.88;
+    }
+  }
+  @keyframes bombBeaconGlow {
+    0%, 100% {
+      transform: translate(-50%, -50%) scale(0.86);
+      opacity: 0.42;
+    }
+    45% {
+      transform: translate(-50%, -50%) scale(1.18);
+      opacity: 1;
+    }
+  }
+  @keyframes bombFuseFlicker {
+    0%, 100% {
+      transform: translate(-50%, -50%) scale(0.94) rotate(-5deg);
+      opacity: 0.92;
+    }
+    35% {
+      transform: translate(-50%, -50%) scale(1.16) rotate(7deg);
+      opacity: 1;
+    }
+    70% {
+      transform: translate(-50%, -50%) scale(1.03) rotate(-2deg);
+      opacity: 0.88;
+    }
+  }
+  @keyframes bombSparkDriftA {
+    0% {
+      transform: translate(0px, 0px) scale(0.4);
+      opacity: 0;
+    }
+    15% {
+      opacity: 1;
+    }
+    75% {
+      transform: translate(8px, -11px) scale(1);
+      opacity: 0.85;
+    }
+    100% {
+      transform: translate(11px, -15px) scale(0.2);
+      opacity: 0;
+    }
+  }
+  @keyframes bombSparkDriftB {
+    0% {
+      transform: translate(0px, 0px) scale(0.4);
+      opacity: 0;
+    }
+    20% {
+      opacity: 0.95;
+    }
+    80% {
+      transform: translate(-7px, -10px) scale(0.9);
+      opacity: 0.75;
+    }
+    100% {
+      transform: translate(-10px, -14px) scale(0.2);
+      opacity: 0;
+    }
+  }
+  @keyframes bombSparkDriftC {
+    0% {
+      transform: translate(0px, 0px) scale(0.35);
+      opacity: 0;
+    }
+    25% {
+      opacity: 0.9;
+    }
+    80% {
+      transform: translate(10px, 3px) scale(0.95);
+      opacity: 0.65;
+    }
+    100% {
+      transform: translate(14px, 5px) scale(0.15);
+      opacity: 0;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .bomb-fx-anim {
+      animation-play-state: paused !important;
+    }
+  }
+`;
 
-    {/* Subtle danger glow halo */}
-    <circle cx="31" cy="39" r="24" fill="url(#bombWarningAura)" />
-    <circle
-      cx="31"
-      cy="39"
-      r="21.5"
-      stroke="#EF4444"
-      strokeWidth="1.4"
-      strokeDasharray="3.5 3.5"
-      opacity="0.7"
-    />
+export interface RealisticBombModelProps {
+  size?: number;
+  animated?: boolean;
+  isMotionPaused?: boolean;
+}
 
-    {/* Visible short curved burning rope fuse */}
-    <path
-      d="M31 16C32.5 10.5 38.5 8 44.5 9.5"
-      stroke="#92400E"
-      strokeWidth="3.6"
-      strokeLinecap="round"
-    />
-    <path
-      d="M31.5 15.5C33.2 10.5 38.8 8.2 44.2 9.5"
-      stroke="#F59E0B"
-      strokeWidth="1.5"
-      strokeDasharray="2.2 2.2"
-      strokeLinecap="round"
-    />
+/**
+ * Realistic 3D dark cast-iron arcade bomb hazard with riveted armor belt,
+ * pulsing red warning beacon, flickering burning rope fuse, and tiny embers.
+ */
+export const RealisticBombModel: React.FC<RealisticBombModelProps> = React.memo(
+  ({
+    size = BOMB_HAZARD_VISUAL_SPEC.gameplaySizePx,
+    animated,
+    isMotionPaused = false,
+  }) => {
+    const showFx = animated ?? size >= 34;
+    const playState = isMotionPaused ? "paused" : "running";
 
-    {/* Glowing red/orange burning fuse tip & sparks */}
-    <g style={{ transformOrigin: "47px 9px", animation: "bombFuseFlicker 0.65s ease-in-out infinite" }}>
-      <circle cx="47.5" cy="9.5" r="7.5" fill="#EF4444" opacity="0.4" />
-      <circle cx="47.5" cy="9.5" r="4.6" fill="#F97316" opacity="0.92" />
-      <path
-        d="M47.5 2L49 6.6L53.8 5.2L50.5 9L54.2 12.2L49.4 11.4L48 15.8L46.2 11.6L41.8 12.8L44.8 9.2L41.5 5.6L46 6.8L47.5 2Z"
-        fill="#FACC15"
-      />
-      <circle cx="47.5" cy="9.2" r="2.1" fill="#FFFFFF" />
-      <circle cx="54.5" cy="4.5" r="1.2" fill="#FB923C" />
-      <circle cx="53.5" cy="14.5" r="1.1" fill="#EF4444" />
-    </g>
+    return (
+      <span
+        role="img"
+        aria-label={BOMB_HAZARD_VISUAL_SPEC.ariaLabel}
+        data-testid="realistic-bomb-model"
+        style={{
+          position: "relative",
+          display: "inline-flex",
+          alignItems: "center",
+          justifyContent: "center",
+          width: `${size}px`,
+          height: `${size}px`,
+          pointerEvents: "none",
+          userSelect: "none",
+        }}
+      >
+        {/* Subtle crimson hazard backlight halo for high orchard sky & grass contrast */}
+        {showFx && (
+          <span
+            data-testid="bomb-warning-aura"
+            className="bomb-fx-anim"
+            style={{
+              position: "absolute",
+              left: "46%",
+              top: "61%",
+              width: "86%",
+              height: "86%",
+              borderRadius: "50%",
+              background:
+                "radial-gradient(circle, rgba(239, 68, 68, 0.38) 0%, rgba(220, 38, 38, 0.16) 52%, rgba(220, 38, 38, 0) 76%)",
+              animation: "bombWarningAuraPulse 1.7s ease-in-out infinite",
+              animationPlayState: playState,
+              pointerEvents: "none",
+            }}
+          />
+        )}
 
-    {/* Iron fuse neck collar */}
-    <rect
-      x="25"
-      y="16.5"
-      width="12"
-      height="5.5"
-      rx="2"
-      fill="url(#bombCollarGrad)"
-      stroke="#020617"
-      strokeWidth="1.6"
-    />
+        {/* Photorealistic 3D dark metallic spherical bomb PNG */}
+        <img
+          src={bombHazardImg}
+          alt={BOMB_HAZARD_VISUAL_SPEC.ariaLabel}
+          width={size}
+          height={size}
+          draggable={false}
+          decoding="async"
+          style={{
+            position: "relative",
+            width: "100%",
+            height: "100%",
+            objectFit: "contain",
+            display: "block",
+            filter: "drop-shadow(0 6px 12px rgba(15, 23, 42, 0.44))",
+            pointerEvents: "none",
+            userSelect: "none",
+          }}
+        />
 
-    {/* Dark black / charcoal spherical bomb body */}
-    <circle
-      cx="31"
-      cy="39.5"
-      r="19"
-      fill="url(#bombSphereGrad)"
-      stroke="#020617"
-      strokeWidth="2.5"
-    />
+        {/* Animated glowing red indicator warning light anchored on front beacon */}
+        {showFx && (
+          <span
+            data-testid="bomb-warning-beacon"
+            className="bomb-fx-anim"
+            style={{
+              position: "absolute",
+              left: "46%",
+              top: "47.8%",
+              width: "26%",
+              height: "26%",
+              borderRadius: "50%",
+              background:
+                "radial-gradient(circle, rgba(255, 238, 238, 0.94) 0%, rgba(239, 68, 68, 0.88) 28%, rgba(220, 38, 38, 0.36) 56%, rgba(220, 38, 38, 0) 78%)",
+              mixBlendMode: "screen",
+              animation: "bombBeaconGlow 1.35s ease-in-out infinite",
+              animationPlayState: playState,
+              pointerEvents: "none",
+            }}
+          />
+        )}
 
-    {/* Glossy metallic specular highlight on upper-left of sphere */}
-    <path
-      d="M19 31C20.5 25.5 24.5 22.8 29 22"
-      stroke="#94A3B8"
-      strokeWidth="3"
-      strokeLinecap="round"
-      opacity="0.55"
-    />
-    <circle cx="17.5" cy="35" r="1.5" fill="#94A3B8" opacity="0.45" />
+        {/* Flickering burning fuse flame + occasional sparks anchored to fuse tip */}
+        {showFx && (
+          <span
+            data-testid="bomb-fuse-flame"
+            style={{
+              position: "absolute",
+              left: "63.5%",
+              top: "11.8%",
+              width: "36%",
+              height: "36%",
+              transform: "translate(-50%, -50%)",
+              pointerEvents: "none",
+            }}
+          >
+            <svg
+              viewBox="0 0 36 36"
+              width="100%"
+              height="100%"
+              className="bomb-fx-anim"
+              style={{
+                position: "absolute",
+                left: "50%",
+                top: "50%",
+                overflow: "visible",
+                transformOrigin: "center center",
+                animation: "bombFuseFlicker 0.56s ease-in-out infinite",
+                animationPlayState: playState,
+              }}
+            >
+              <defs>
+                <radialGradient id="bombFlameHalo" cx="50%" cy="52%" r="50%">
+                  <stop offset="0%" stopColor="#FDE047" stopOpacity="0.95" />
+                  <stop offset="42%" stopColor="#F97316" stopOpacity="0.72" />
+                  <stop offset="76%" stopColor="#EF4444" stopOpacity="0.30" />
+                  <stop offset="100%" stopColor="#EF4444" stopOpacity="0" />
+                </radialGradient>
+              </defs>
+              <circle cx="18" cy="18" r="16" fill="url(#bombFlameHalo)" />
+              <path
+                d="M18 4 C22 10, 26 15, 22.5 22 C20.5 25.5, 15.5 25.5, 13.5 22 C10 15.5, 14 10, 18 4 Z"
+                fill="#F97316"
+                opacity="0.94"
+              />
+              <path
+                d="M18 8.5 C20.5 13, 22.2 16.5, 20 20.5 C19 22.3, 17 22.3, 16 20.5 C13.8 16.5, 15.5 13, 18 8.5 Z"
+                fill="#FDE047"
+              />
+              <circle cx="18" cy="18" r="3" fill="#FFFFFF" />
+            </svg>
 
-    {/* Unmistakable hazard warning triangle + exclamation mark badge */}
-    <path
-      d="M31 29.5L40.5 46.5H21.5L31 29.5Z"
-      fill="#FACC15"
-      stroke="#DC2626"
-      strokeWidth="2.2"
-      strokeLinejoin="round"
-    />
-    <path d="M31 35V40.8" stroke="#0F172A" strokeWidth="2.6" strokeLinecap="round" />
-    <circle cx="31" cy="43.8" r="1.45" fill="#0F172A" />
-  </svg>
+            <span
+              className="bomb-fx-anim"
+              style={{
+                position: "absolute",
+                left: "52%",
+                top: "44%",
+                width: "3px",
+                height: "3px",
+                borderRadius: "50%",
+                backgroundColor: "#FEF08A",
+                boxShadow: "0 0 4px #F97316",
+                animation: "bombSparkDriftA 1.05s ease-out infinite",
+                animationPlayState: playState,
+              }}
+            />
+            <span
+              className="bomb-fx-anim"
+              style={{
+                position: "absolute",
+                left: "45%",
+                top: "46%",
+                width: "2.5px",
+                height: "2.5px",
+                borderRadius: "50%",
+                backgroundColor: "#FB923C",
+                boxShadow: "0 0 3px #EF4444",
+                animation: "bombSparkDriftB 1.45s ease-out -0.5s infinite",
+                animationPlayState: playState,
+              }}
+            />
+            <span
+              className="bomb-fx-anim"
+              style={{
+                position: "absolute",
+                left: "56%",
+                top: "52%",
+                width: "2px",
+                height: "2px",
+                borderRadius: "50%",
+                backgroundColor: "#FFFFFF",
+                boxShadow: "0 0 4px #FDE047",
+                animation: "bombSparkDriftC 1.85s ease-out -1.1s infinite",
+                animationPlayState: playState,
+              }}
+            />
+          </span>
+        )}
+      </span>
+    );
+  }
 );
+
+/** Backward-compatible export preserving existing references to the upgraded 3D bomb hazard model. */
+export const CartoonBombSprite = RealisticBombModel;
 
 function formatTimerMs(ms: number): string {
   const totalSeconds = Math.max(0, Math.ceil(ms / 1000));
@@ -439,7 +630,7 @@ export const FruitCatcherExercise: React.FC<FruitCatcherExerciseProps> = ({
   // Keep sidebar/header hidden for the full lifetime of Fruit Catcher & warm orchard image cache
   useEffect(() => {
     onResultFullScreenChange?.(true);
-    preloadOrchardEnvironmentImages(Object.values(REALISTIC_FRUIT_IMAGE_SRC));
+    preloadOrchardEnvironmentImages([...Object.values(REALISTIC_FRUIT_IMAGE_SRC), bombHazardImg]);
   }, [onResultFullScreenChange]);
 
   useEffect(() => {
@@ -1847,6 +2038,7 @@ export const FruitCatcherExercise: React.FC<FruitCatcherExerciseProps> = ({
                 transform: translateY(0);
               }
             }
+            ${BOMB_ANIMATION_KEYFRAMES_CSS}
           `}</style>
 
         {/* Hero Orchard Welcome & Visible Bomb Safety Reminder */}
@@ -1903,7 +2095,7 @@ export const FruitCatcherExercise: React.FC<FruitCatcherExerciseProps> = ({
             <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
               <RealisticFruitModel kind="strawberry" size={46} />
               <RealisticFruitModel kind="banana" size={48} />
-              <CartoonBombSprite size={46} />
+              <RealisticBombModel size={54} />
             </div>
           </div>
 
@@ -1923,7 +2115,7 @@ export const FruitCatcherExercise: React.FC<FruitCatcherExerciseProps> = ({
               fontWeight: 800,
             }}
           >
-            <CartoonBombSprite size={38} />
+            <RealisticBombModel size={42} />
             <span>{BOMB_SAFETY_REMINDER}</span>
           </div>
         </div>
@@ -2794,16 +2986,7 @@ export const FruitCatcherExercise: React.FC<FruitCatcherExerciseProps> = ({
 
       {/* Animations for catch points popup, bomb fuse spark flicker, basket glow, stars & confetti */}
       <style>{`
-        @keyframes bombFuseFlicker {
-          0%, 100% {
-            transform: scale(1) rotate(0deg);
-            opacity: 1;
-          }
-          50% {
-            transform: scale(1.2) rotate(12deg);
-            opacity: 0.85;
-          }
-        }
+        ${BOMB_ANIMATION_KEYFRAMES_CSS}
         @keyframes fruitCatchFloat {
           0% {
             transform: translate(-50%, 0) scale(0.7);
@@ -3003,7 +3186,16 @@ export const FruitCatcherExercise: React.FC<FruitCatcherExerciseProps> = ({
               }}
             >
               {fruit.isRotten ? (
-                <CartoonBombSprite size={58} />
+                <RealisticBombModel
+                  size={BOMB_HAZARD_VISUAL_SPEC.gameplaySizePx}
+                  animated={true}
+                  isMotionPaused={
+                    isPaused ||
+                    !basketTelemetry.isActiveControl ||
+                    isLevelComplete ||
+                    isGameOver
+                  }
+                />
               ) : (
                 <RealisticFruitModel
                   kind={fruit.type}
@@ -3183,7 +3375,7 @@ export const FruitCatcherExercise: React.FC<FruitCatcherExerciseProps> = ({
                   justifyContent: "center",
                 }}
               >
-                <CartoonBombSprite size={60} />
+                <RealisticBombModel size={66} />
               </div>
 
               <div>
